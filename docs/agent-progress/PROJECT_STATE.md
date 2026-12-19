@@ -2,7 +2,7 @@
 
 **Revision:** branch `gpu`, pushed to `origin` (`limonetexd/ios-sweet-gpu`) for CI builds; `origin/gpu` may trail local HEAD. Agent files (`CLAUDE.md`, `.claude/`, this directory) are tracked.
 
-**Phase:** 0, 1, 1b done. Metal is the primary path (user, 2026-11-08). Metal draws the UI on the phone with `metal_profile=1` and patches 0003-0007 (0160vA: UI renders recognisably); on-device self-test 15 of 19 pass (0160vA). Details and work list: `METAL_FINDINGS.md`. `fix-in-place` still governs GL, which stays the default. No kernel or device changes.
+**Phase:** 0, 1, 1b done. Metal is the primary path (user, 2026-11-08). Metal draws the UI on the phone with `metal_profile=1` and patches 0003-0007 (0160vA: UI renders recognisably); on-device self-test 15 of 19 pass (0160vA). Details and work list: `METAL_FINDINGS.md`. `fix-in-place` still governs GL, which stays what the boot scripts give without `sweetmetal=1` boot-args. No kernel or device changes.
 
 ## What works, at what evidence level
 

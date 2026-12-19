@@ -4,7 +4,9 @@ Bounded helpers (three read-only, one writer, one consultant). Copy each into `.
 
 The point is token economy: a subagent burns its own context on breadth and returns a table. It never returns prose you have to re-read.
 
-## Model routing (2026-11-10)
+## Model routing (2026-11-10; default rule 2026-11-28)
+
+Default (user, 2026-11-28): subagents use `model="haiku"` for data gathering and `model="sonnet"` for analysis and judgment calls. `model="opus"` only for complex multi-step reasoning: the rows below that name opus (kernel/GPU/driver code, diff review, architecture) are those cases. Anything not in the table goes to haiku or sonnet, never opus by default. Pass `model` explicitly on every Agent call.
 
 | Work | Model (agent) | Effort | Why |
 | --- | --- | --- | --- |

@@ -17,3 +17,6 @@ userland/out2/
 firmware-modem/
 .tmp-hfsplus/
 xnu/out-*/
+
+# macOS Finder metadata
+.DS_Store
