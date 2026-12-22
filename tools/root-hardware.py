@@ -4,7 +4,7 @@
   python3 -I tools/root-hardware.py MOUNTED_ROOT HW_DIR [--undo]
 
 HW_DIR is what tools/hw-build.sh made (out/ and firmware/). Installs the Wi-Fi daemon, the speaker
-daemon with the ADSP and amplifier firmware, SweetAudio.driver and the BlueTool stand-in, and edits
+daemon with the ADSP, sensor and amplifier files, SweetAudio.driver and the BlueTool stand-in, and edits
 three things in launchd's merged plist: two new jobs and bluetoothd's transport. The SIM stays off
 (cell.off, ipa.off). Each job ends at once unless boot-arg sweethw has its bit (1 Wi-Fi, 4 speaker). Originals are kept once as *.pre-hw and --undo puts them back.
 Run again it changes nothing.
@@ -66,6 +66,13 @@ def main():
            (out('hwrun'), LOCAL + 'bin/hwrun', 0o755), (out('netsvc'), LOCAL + 'bin/netsvc', 0o755),
            (fw('awinic/aw882xx_pid_2032_acf.bin'), LOCAL + 'fw/awinic/aw882xx_pid_2032_acf.bin', 0o644)]
     put += [(fw('adsp/' + n), LOCAL + 'fw/adsp/' + n, 0o644) for n in sorted(os.listdir(fw('adsp')))]
+    # The ADSP's sensors process stops the whole DSP, sound included, when it finds no configuration:
+    # /vendor/etc/sensors, /vendor/lib/rfsa/adsp and six files of /sys/devices/soc0, all from this phone
+    for top in ('sensors', 'dsp', 'soc0'):
+        found = [os.path.relpath(os.path.join(d, n), fw('')) for d, _, names in os.walk(fw(top)) for n in names]
+        if not found:
+            sys.exit('missing in the firmware: ' + top)
+        put += [(fw(n), LOCAL + 'fw/' + n, 0o644) for n in sorted(found)]
     put += [(out('SweetAudio.driver/' + n), DRIVER + '/' + n, m)
             for n, m in (('SweetAudio', 0o755), ('Info.plist', 0o644))]
     changed = 0
