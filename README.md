@@ -43,6 +43,7 @@ A lead model plans and reviews; a stronger model writes kernel and driver code f
 ### Credits
 
 - Base port: [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) and its contributors (MIT).
+- Hardware: [DC28088/ios-sweet](https://github.com/DC28088/ios-sweet) (damjankakak3, Dan Cheriyan) wrote the vibration, speaker, Bluetooth and Wi-Fi board support imported in kernel patch 0187 and in the daemons built around it. The Wi-Fi daemon itself is [Yofuness/ios-flame](https://github.com/Yofuness/ios-flame) (MIT). They build on Bergamota (ry-diffusion) and HackiOS (OOSEX GANG).
 - Parallel work: [DanaTheScripterAlt/ios-sweet](https://github.com/DanaTheScripterAlt/ios-sweet) continued the base port (kernel patches 0082–0249, mostly produced with OpenCode and Codex agents). Some of its display-path work is ported into this fork's GPU line with credit in the specs under `docs/`. Patch numbers 0082 onward are different series in the two forks.
 - Metal driver base: [oosexgang/hackios-xnu-userland](https://github.com/oosexgang/hackios-xnu-userland) at a pinned commit (MIT).
 - GPU back end: [Mesa](https://mesa3d.org) freedreno / ir3 (MIT).
