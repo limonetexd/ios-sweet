@@ -6,9 +6,12 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 
 ## State (2026-12-22, 16:10)
 - Phone: in fastboot, `userdata` = payload 0200 + hardware (26 of 26 chunks, 2026-12-22 16:50). Rollback `root/grow-test.raw`.
-- **0200a booted once** (17:08, everything on) and came back by itself after 634 s. Log: `logs/xnu-0200a.txt` (9648 lines, local only).
-  **The log is not analysed yet** and the user has not said what they saw. First look only: the GPU draws (fence 16100, so the new zap
-  address works), the WLAN SMMU stream is `ok`, the supply votes in the first lines complete. The user left and asked to stop here.
+- **0200a booted once** (17:08, everything on), back by itself after 634 s; log analysed (`TEST_LOG.md`, last row). By the log: Wi-Fi joined and
+  carried traffic, vibration sent 92 buzzes, Bluetooth controller up, **speaker failed**. The user has not said what they saw or felt.
+- **Speaker cause (known, DC28088 had it too):** the DSP aborts in its sensors process because `/vendor/etc/sensors` is not in our root. Do not just
+  skip that process: they report the DSP's watchdog then stops it. Cure: copy from this phone's vendor partition, read-only, in recovery,
+  `etc/sensors` (119 files) -> `/var/local/fw/sensors` and `lib/rfsa/adsp` (35 files) -> `/var/local/fw/dsp`; add both to `tools/root-hardware.py`.
+  Check first that our `fastrpc.c` maps `/vendor/lib/rfsa/adsp`. Never into git.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
 - Hardware userland: `tools/hw-build.sh` -> `~/Developer/ios-sweet-work/hw-userland/out`; firmware read from this phone (read-only)
@@ -30,8 +33,9 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
    `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
    `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
    They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
-3. **Start here:** ask the user what they saw in 0200a (step 4) and triage its log. No flash is needed to boot 0200b or 0200z. For a new
-   payload: `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
+3. **Start here:** ask the user what they saw in 0200a (step 4). Then the speaker files (State above): phone in recovery, pull, new payload,
+   `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
+   Booting 0200b or 0200z needs no flash.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
 5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on

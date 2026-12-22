@@ -43,7 +43,10 @@ Fidelity is the real device unless stated. Commit = the kernel/image the observa
 | Blur-dismiss stability (App Library / Control Center) | not-working | intermittent freeze NOTES:535,802; roadmap B11 still TODO | 0101–0108 |
 | Long soak | not-tested | roadmap B12 TODO; longest run recorded 420–632 s | n/a |
 | Wallpaper / PosterBoard | not-working | NOTES:111-113,997; 0157 AMFI fix and gpu3 root not yet observed to fix it | 0159 |
-| Wi-Fi WCN3990 | experimental | rungs 1–2 passed NOTES:34-61; rung 3 on gpu3 started NOTES:91-94, **result not recorded**. Association seen only on another kernel, NOTES:913-918 | 0159 |
+| Wi-Fi WCN3990 | partially-working | 0200a, real device, one boot: WPA2 join, DHCP, traffic, no modem crash (`TEST_LOG.md` 2026-12-22). No second boot, no soak | xnu 0187-0188 |
+| Vibration (AW8624) | experimental | 0200a: chip id read, 92 buzzes sent; the user has not said they felt it | xnu 0187-0188 |
+| Bluetooth (WCN3990) | experimental | 0200a: controller and bluetoothd up; nothing paired | xnu 0187-0188 |
+| Speaker (ADSP + AW882xx) | not-working | 0200a: DSP ERR-FATAL `SNS_REG_INIT`, sensor files missing in our root | xnu 0187-0188 |
 | Battery / fuel gauge | experimental | SDAM 58 % / 4031 mV on a different image (`notes/agents/INDEX.md:32-36`); roadmap C4 TODO | n/a |
 | TSENS thermal log | partially-working | NOTES:214 (44–59.8 °C) | 0143 |
-| Audio, Bluetooth, camera, sensors, GPS, cellular, SEP | not-tested | README lists them absent; deferred by `CLAUDE.md` priority order or unbuilt here | n/a |
+| Microphone, camera, sensors, GPS, cellular, SEP | not-tested | README lists them absent; deferred by `CLAUDE.md` priority order or unbuilt here | n/a |
