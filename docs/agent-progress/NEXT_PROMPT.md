@@ -6,7 +6,7 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 
 ## State (2026-12-22, 16:10)
 - Phone: in fastboot, `userdata` = payload 0199, good. Rollback `root/grow-test.raw`.
-- Kernel: xnu 0185-0188 pushed (`a75d825`), CI run **51090311897**; goes to `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
+- Kernel: xnu 0185-0188 pushed (`46a24d2`), CI run **51091826115**; goes to `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
 - Hardware userland: `tools/hw-build.sh` -> `~/Developer/ios-sweet-work/hw-userland/out`; firmware read from this phone (read-only)
   in `~/Developer/ios-sweet-work/firmware-sweet`, 38 files, hashes equal to the phone's. Never into git.
