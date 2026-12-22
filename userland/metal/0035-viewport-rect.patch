@@ -1,0 +1,482 @@
+
+Subject: metal 0035: -setViewport:'s rectangle under sweetx bit 0x40
+
+backboardd asked for a viewport smaller than its attachment 911 times in 0197a and 1605 in 0196c:
+CoreAnimation's blur, 232x80, 116x40 and 58x20 at 0,0 of 464x160. The rectangle was dropped, so
+every level painted the whole attachment. With the bit it goes to the library in rwa_draw.viewport
+(appended; doubles) and becomes Gallium's viewport: scale { vw/2, -(vh/2) }, translate { vx + vw/2,
+vy + vh/2 }, the transform of HakiOS sunfish-kernel 263b467f, air_metal.c (MIT). A rectangle wholly
+off the attachment draws nothing, through an empty scissor: freedreno's derived scissor would leave
+column or row 0 open. Load-action clears are not limited. Host test: air_metal_test --draw-viewport.
+Off: viewport is NULL and Gallium gets the values it got; the "not implemented" line is rate-limited.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index 9712fee..8874615 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -27,6 +27,7 @@
+ #include <dlfcn.h>
+ #include <stdarg.h>
+ #include <stddef.h>
++#include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -8143,6 +8144,43 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+          return -1;
+    }
+ 
++   /*
++    * 0035: the viewport rectangle (rwa_draw.viewport). The transform is HakiOS's
++    * (sunfish-kernel 263b467f, components/metal/tools/mesa/air/air_metal.c, MIT): scale
++    * { vw / 2, -(vh / 2) }, translate { vx + vw / 2, vy + vh / 2 }, worked out in double
++    * because MTLViewport is. With no rectangle these are the four values every draw had.
++    *
++    * What keeps a primitive that crosses the edge inside the rectangle: softpipe clips to
++    * the view volume; freedreno clips only to its guard band and relies on the scissor that
++    * fd_set_viewport_states derives from this state. That one is taken in float and clamped
++    * to 0..16384 before it becomes an integer, so a negative or a huge edge does not wrap,
++    * and the framebuffer's own scissor bounds the rest. But its far edge is inclusive and
++    * at least 0 (MAX2(max, 1) - 1): a rectangle wholly left of or above the attachment, or
++    * of no size at 0, would leave column or row 0 open. Such a rectangle is therefore drawn
++    * with the whole attachment's viewport and an EMPTY scissor, the same "rasterise
++    * nothing" the scissor below already uses.
++    */
++   float vp_scale[2] = { w / 2.0f, h / 2.0f }, vp_translate[2] = { w / 2.0f, h / 2.0f };
++   bool vp_empty = false;
++   if (draw->viewport) {
++      const double *v = draw->viewport;
++      const float scale[2] = { (float)(v[2] / 2.0), (float)(v[3] / 2.0) };
++      const float translate[2] = { (float)(v[0] + v[2] / 2.0), (float)(v[1] + v[3] / 2.0) };
++      if (!isfinite(scale[0]) || !isfinite(scale[1]) || !isfinite(translate[0]) ||
++          !isfinite(translate[1])) {
++         say(why, why_size, "a viewport of %gx%g at %g,%g, which is not a rectangle", v[2],
++             v[3], v[0], v[1]);
++         return -1;
++      }
++      vp_empty = scale[0] == 0.0f || scale[1] == 0.0f ||
++                 MAX2(v[0], v[0] + v[2]) <= 0.0 || MIN2(v[0], v[0] + v[2]) >= (double)w ||
++                 MAX2(v[1], v[1] + v[3]) <= 0.0 || MIN2(v[1], v[1] + v[3]) >= (double)h;
++      if (!vp_empty) {
++         memcpy(vp_scale, scale, sizeof(vp_scale));
++         memcpy(vp_translate, translate, sizeof(vp_translate));
++      }
++   }
++
+    /* The framebuffer, from the caller's own textures (bind_pass_framebuffer). */
+    struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
+    struct pipe_surface *zsurf = NULL;
+@@ -8175,8 +8213,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+        * it is landed against -- it must turn from (100+x, 200+y, ...) into
+        * (100+x, 200+(3-y), ...), the texture mirrored vertically, on both back ends.
+        */
+-      .scale = { w / 2.0f, -(h / 2.0f), zfar - znear },
+-      .translate = { w / 2.0f, h / 2.0f, znear } });
++      .scale = { vp_scale[0], -vp_scale[1], zfar - znear },
++      .translate = { vp_translate[0], vp_translate[1], znear } });
+ 
+    pipe->bind_blend_state(pipe, render->blend);
+    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
+@@ -8210,7 +8248,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * rasterizer state (pctx->clear "is only for full-surface clears", freedreno_draw.c;
+     * softpipe's clears the whole surface), which is Metal's rule for a load action.
+     */
+-   if (draw->scissor) {
++   if (vp_empty) {   /* 0035: nothing of the viewport is on the attachment */
++      pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){ 0 });
++      pipe->bind_rasterizer_state(pipe, render->rast_scissor);
++   } else if (draw->scissor) {
+       uint64_t x0 = MIN2((uint64_t)draw->scissor[0], (uint64_t)w);
+       uint64_t y0 = MIN2((uint64_t)draw->scissor[1], (uint64_t)h);
+       uint64_t x1 = MIN2((uint64_t)draw->scissor[0] + draw->scissor[2], (uint64_t)w);
+diff --git a/tools/mesa/air/air_metal.h b/tools/mesa/air/air_metal.h
+index 99c23ce..987cb8c 100644
+--- a/tools/mesa/air/air_metal.h
++++ b/tools/mesa/air/air_metal.h
+@@ -1237,8 +1237,8 @@ void rwa_render_destroy(struct rwa_render *render);
+  * because that is where Metal puts it: -setStencilReferenceValue: is a method of the render
+  * command encoder, not a property of MTLDepthStencilDescriptor.
+  *
+- * `depth_range` is MTLViewport's znear and zfar, the only part of a viewport this contract
+- * carries, and it is here because without it a depth test has nothing to test: the vertex
++ * `depth_range` is MTLViewport's znear and zfar (its rectangle is `viewport`, at the end of
++ * the struct), and it is here because without it a depth test has nothing to test: the vertex
+  * stage this library generates puts all four corners at clip z = 0, and Metal's NDC z runs
+  * from 0 at the near plane, so the window depth of that quad is exactly `znear`. Two draws
+  * that differ only in `depth_range` are the same picture at two depths. NULL is { 0, 1 },
+@@ -1464,6 +1464,19 @@ struct rwa_draw {
+ 	 */
+ 	unsigned discard_color_mask;
+ 	int discard_depth;
++
++	/*
++	 * 0035: THE VIEWPORT RECTANGLE, the other half of -setViewport: (depth_range above is
++	 * znear and zfar). NULL is the whole attachment, which is what every draw before this
++	 * field did, with the same values handed to Gallium. A pointer is four values
++	 * { originX, originY, width, height } in pixels from the top left, doubles as
++	 * MTLViewport has them: fractional, or past the attachment on any side, is legal. What
++	 * lies outside the attachment is not drawn; a rectangle with no area, or none of it on
++	 * the attachment, draws nothing; one that is not finite is refused with a sentence. The
++	 * scissor stays in attachment pixels, not relative to this, and the pass's load actions
++	 * are not limited by it, as in Metal. APPENDED, like everything since the indexed forms.
++	 */
++	const double *viewport;
+ };
+ 
+ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+diff --git a/tools/mesa/air/air_metal_test.c b/tools/mesa/air/air_metal_test.c
+index ad5c127..4ef13ae 100644
+--- a/tools/mesa/air/air_metal_test.c
++++ b/tools/mesa/air/air_metal_test.c
+@@ -62,6 +62,7 @@
+  */
+ 
+ #include <errno.h>
++#include <math.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -6654,6 +6655,189 @@ run_scissor(const char *path, const char *func)
+    return failed ? 1 : 0;
+ }
+ 
++/*
++ * 0035: rwa_draw.viewport, every texel read back.
++ *
++ * The attachment is 64x48. The vertex stage is supplied, because the point is where clip
++ * space lands: a strip of four corners at +-k, k = 1 for a quad that is exactly the viewport
++ * and 4 for one that crosses all of its edges and has to be cut at them. The fragment writes
++ * { [[position]].xy, the interpolated clip xy }, so a texel says both which pixel it is and
++ * which part of the viewport it was drawn as:
++ *
++ *    struct V { float4 p [[position]]; float2 c; };
++ *    vertex V vp_v(uint i [[vertex_id]], constant float4 &k [[buffer(0)]])
++ *    { V o; o.c = (float2(i & 1, i >> 1) * 2 - 1) * k.x; o.p = float4(o.c, 0, 1); return o; }
++ *    fragment float4 vp_f(V in [[stage_in]]) { return float4(in.p.xy, in.c); }
++ *
++ * A texel is wanted when its centre is inside the rectangle and on the attachment; every other
++ * one must hold the pass's clear, over an attachment pre-filled with a stale value, so a clear
++ * limited by the viewport fails by name. "No rectangle" is the first case, and the same draw
++ * after the others, and with the whole attachment as the rectangle, must give its bytes.
++ *
++ *   air_metal_test --draw-viewport FILE.metallib   (with vp_v and vp_f in it)
++ */
++struct vp_case {
++   const char *name;
++   const double *view;       /* NULL: none */
++   const unsigned *scissor;  /* NULL: none */
++   float k;
++};
++
++static bool
++vp_draw(struct rwa_render *render, struct rwa_texture *t, struct rwa_buffer *kbuf,
++        const struct vp_case *vc, float *px, char *why, size_t why_size)
++{
++   const float stale[4] = { 7, 7, 7, 7 }, clear[4] = { -9, -9, -9, -9 };
++   const unsigned origin[3] = { 0, 0, 0 }, extent[3] = { SC_W, SC_H, 1 };
++   for (unsigned i = 0; i < SC_W * SC_H; i++)
++      memcpy(&px[4 * i], stale, sizeof(stale));
++   ((float *)rwa_buffer_map(kbuf))[0] = vc->k;
++   struct rwa_texture *c[1] = { t };
++   const struct rwa_draw draw = {
++      .color = c, .color_count = 1, .clear_color = clear,
++      .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++      .primitive = 4 /* MTLPrimitiveTypeTriangleStrip */,
++      .vertex_start = 0, .vertex_count = 4,
++      .scissor = vc->scissor, .viewport = vc->view,
++   };
++   return rwa_texture_write(t, 0, 0, origin, extent, px, 0, why, why_size) == 0 &&
++          rwa_render_draw(render, &draw, why, why_size) == 0 &&
++          rwa_texture_read(t, 0, 0, origin, extent, px, 0, why, why_size) == 0;
++}
++
++static bool
++vp_case_run(struct rwa_render *render, struct rwa_texture *t, struct rwa_buffer *kbuf,
++            const struct vp_case *vc, float *px)
++{
++   char why[WHY] = "";
++   if (!vp_draw(render, t, kbuf, vc, px, why, sizeof(why))) {
++      printf("air_metal_test: viewport: %-44s FAIL: %s\n", vc->name, why);
++      return false;
++   }
++   const double whole[4] = { 0, 0, SC_W, SC_H };
++   const double *v = vc->view ? vc->view : whole;
++   unsigned bad = 0, drawn = 0;
++   for (unsigned y = 0; y < SC_H; y++) {
++      for (unsigned x = 0; x < SC_W; x++) {
++         const float *p = &px[4 * (y * SC_W + x)];
++         const double cx = x + 0.5, cy = y + 0.5;
++         bool in = cx >= v[0] && cx < v[0] + v[2] && cy >= v[1] && cy < v[1] + v[3];
++         if (vc->scissor)
++            in = in && x >= vc->scissor[0] && x < vc->scissor[0] + vc->scissor[2] &&
++                 y >= vc->scissor[1] && y < vc->scissor[1] + vc->scissor[3];
++         bool ok;
++         if (in) {
++            const double wx = (cx - v[0]) / (v[2] / 2) - 1, wy = 1 - (cy - v[1]) / (v[3] / 2);
++            ok = p[0] == (float)cx && p[1] == (float)cy && p[2] > wx - 1e-3 &&
++                 p[2] < wx + 1e-3 && p[3] > wy - 1e-3 && p[3] < wy + 1e-3;
++         } else {
++            ok = p[0] == -9 && p[1] == -9 && p[2] == -9 && p[3] == -9;
++         }
++         drawn += p[0] != -9;
++         if (!ok && bad++ < 4)
++            printf("air_metal_test: viewport: %s: texel (%u,%u) is %g %g %g %g, wanted %s\n",
++                   vc->name, x, y, p[0], p[1], p[2], p[3], in ? "the quad" : "the clear");
++      }
++   }
++   printf("air_metal_test: viewport: %-44s %4u texels %s\n", vc->name, drawn,
++          bad ? "FAIL" : "PASS");
++   return bad == 0;
++}
++
++static int
++run_viewport(const char *path)
++{
++   setenv("RWA_SOFTWARE", "1", 0);
++   char why[WHY] = "";
++   struct rwa_device *device = rwa_device_open(why, sizeof(why));
++   if (!device) {
++      printf("air_metal_test: rwa_device_open: %s\n", why);
++      return 1;
++   }
++   printf("air_metal_test: device is \"%s\"\n", rwa_device_name(device));
++   struct metallib lib = { 0 };
++   char vname[256], fname[256];
++   const uint8_t *vcode = NULL, *fcode = NULL;
++   size_t vsize = 0, fsize = 0;
++   if (!load_metallib(path, &lib) ||
++       !find_function(&lib, "vp_v", vname, sizeof(vname), &vcode, &vsize) ||
++       !find_function(&lib, "vp_f", fname, sizeof(fname), &fcode, &fsize))
++      return 1;
++   struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1,
++                                     .color_format = { MTL_RGBA32_FLOAT } };
++   struct rwa_render_info info = { 0 };
++   struct rwa_render *render = rwa_render_create(device, vcode, vsize, "vp_v", fcode, fsize,
++                                                 "vp_f", &shape, &info, why, sizeof(why));
++   const struct rwa_texture_shape ts = {
++      .pixel_format = MTL_RGBA32_FLOAT, .type = MTL_TEXTURE_TYPE_2D, .width = SC_W,
++      .height = SC_H, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
++      .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_RENDER_TARGET,
++   };
++   struct rwa_texture *t = render ? rwa_texture_create(device, &ts, why, sizeof(why)) : NULL;
++   struct rwa_buffer *kbuf = t ? rwa_buffer_create(device, 16, why, sizeof(why)) : NULL;
++   if (!kbuf) {
++      printf("air_metal_test: viewport: %s\n", why);
++      return 1;
++   }
++   static const double whole[4] = { 0, 0, SC_W, SC_H }, half[4] = { 0, 0, 32, 24 },
++      eighth[4] = { 0, 0, 8, 6 }, at[4] = { 8, 4, 16, 12 }, before[4] = { -16, -12, 64, 48 },
++      past[4] = { 40, 30, 64, 48 }, around[4] = { -1000, -1000, 2064, 2048 },
++      frac[4] = { 8.25, 4.75, 16.5, 12.125 }, left[4] = { -20, 0, 20, 48 },
++      above[4] = { 0, -48, 64, 48 }, right[4] = { 64, 0, 10, 48 }, below[4] = { 0, 48, 64, 9 },
++      thin[4] = { 0, 0, 0, 48 }, nothing[4] = { 0, 0, 0, 0 };
++   static const unsigned sc[4] = { 20, 10, 30, 30 };
++   static const struct vp_case cases[] = {
++      { "no rectangle", NULL, NULL, 1 },
++      { "half size at 0,0", half, NULL, 1 },
++      { "half size at 0,0, quad past its edges", half, NULL, 4 },
++      { "an eighth at 0,0", eighth, NULL, 1 },
++      { "{8,4,16,12}", at, NULL, 1 },
++      { "{8,4,16,12}, quad past its edges", at, NULL, 4 },
++      { "half off the left and the top", before, NULL, 1 },
++      { "off the right and the bottom", past, NULL, 1 },
++      { "past the attachment on every side", around, NULL, 1 },
++      { "fractional {8.25,4.75,16.5,12.125}", frac, NULL, 1 },
++      { "fractional, quad past its edges", frac, NULL, 4 },
++      { "wholly left of the attachment", left, NULL, 4 },
++      { "wholly above it", above, NULL, 4 },
++      { "wholly right of it", right, NULL, 4 },
++      { "wholly below it", below, NULL, 4 },
++      { "zero width", thin, NULL, 4 },
++      { "zero size", nothing, NULL, 4 },
++      { "half size with a scissor {20,10,30,30}", half, sc, 4 },
++      { "zero width with a scissor", thin, sc, 4 },
++   };
++   static float first[SC_W * SC_H * 4], px[SC_W * SC_H * 4];
++   unsigned failed = 0;
++   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
++      failed += !vp_case_run(render, t, kbuf, &cases[i], i == 0 ? first : px);
++   const struct vp_case same[] = { { "no rectangle, after the others: same bytes", NULL, NULL, 1 },
++                                   { "the whole attachment: same bytes", whole, NULL, 1 } };
++   for (unsigned i = 0; i < 2; i++) {
++      bool ok = vp_case_run(render, t, kbuf, &same[i], px) &&
++                memcmp(px, first, sizeof(px)) == 0;
++      if (!ok)
++         printf("air_metal_test: viewport: %s: FAIL\n", same[i].name);
++      failed += !ok;
++   }
++   const double odd[2][4] = { { 0, 0, NAN, 48 }, { INFINITY, 0, 64, 48 } };
++   for (unsigned i = 0; i < 2; i++) {
++      const struct vp_case vc = { "not finite", odd[i], NULL, 1 };
++      why[0] = '\0';
++      bool refused = !vp_draw(render, t, kbuf, &vc, px, why, sizeof(why)) && why[0];
++      printf("air_metal_test: viewport: %-44s %s (%s)\n", "not finite is refused",
++             refused ? "PASS" : "FAIL", why);
++      failed += !refused;
++   }
++
++   rwa_buffer_destroy(kbuf);
++   rwa_texture_destroy(t);
++   rwa_render_destroy(render);
++   rwa_device_close(device);
++   printf("air_metal_test: viewport: %u case%s failed\n", failed, failed == 1 ? "" : "s");
++   return failed ? 1 : 0;
++}
++
+ /*
+  * 0015: AN UNALIGNED CONSTANT BUFFER WITH NO air.buffer_size, in both upload modes. Each
+  * function reads `constant float4 *c [[buffer(0)]]`, bound at byte 20 of 2048 (softpipe
+@@ -7275,6 +7459,13 @@ main(int argc, char **argv)
+       }
+       return run_scissor(argv[2], argv[3]);
+    }
++   if (argc >= 2 && !strcmp(argv[1], "--draw-viewport")) {
++      if (argc != 3) {
++         fprintf(stderr, "usage: %s --draw-viewport FILE.metallib\n", argv[0]);
++         return 2;
++      }
++      return run_viewport(argv[2]);
++   }
+    if (argc >= 2 && !strcmp(argv[1], "--draw")) {
+       if (argc < 4) {
+          fprintf(stderr, "usage: air_metal_test --draw FILE.metallib FUNCTION "
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index 1c52de3..f76a16e 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -175,6 +175,7 @@ extern int rwd_small_formats;
+ #define RWD_SWEETX_BUFTEX   0x08u   /* 0032: a texture over a buffer's own memory */
+ #define RWD_SWEETX_SHAPELOG 0x10u   /* 0033: A8/R8/R32F textures and path pipelines logged */
+ #define RWD_SWEETX_EXCLOG   0x20u   /* 0034: an uncaught exception's reason logged */
++#define RWD_SWEETX_VIEWPORT 0x40u   /* 0035: -setViewport:'s rectangle reaches the library */
+ extern long rwd_sweetx_bits;
+ unsigned rwd_sweetx(void);
+ unsigned rwd_sweetx_parse(const char *boot_args);
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index 0885d97..504b6b5 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -63,7 +63,7 @@
+  * has four methods Apple leaves answering NO, overridden here with the truth about the
+  * descriptor), the render pass descriptor's depth and stencil attachments, and the
+  * depth-range half of -setViewport:, which is the only thing in Metal that moves this
+- * driver's quad in z at all.
++ * driver's quad in z at all (its rectangle: metal 0035, sweetx bit 0x40).
+  *
+  * ARGUMENT BUFFERS are here, and what they are here is a RECORDER: Metal's encoder writes
+  * 8-byte handles into a buffer and those are an Apple GPU's descriptors, so this driver
+@@ -81,7 +81,7 @@
+  * it and a copy would lose the writes.
+  *
+  * What is NOT here, and is not pretended: heaps, blit encoders, events, multisample
+- * resolve, and the rectangle half of a viewport -- the rest of docs/metal.md 10.8.
++ * resolve -- the rest of docs/metal.md 10.8.
+  *
+  * Every line this file writes carries the PROCESS it was written by
+  * (`redwoodmetal[progname pid]:`, see rw_print): a driver is a library, four or five
+@@ -334,6 +334,9 @@
+ 	/* 0020: MTLLoadActionDontCare attachments, first draw of a pass only; APPENDED */
+ 	unsigned discard_color_mask;
+ 	int discard_depth;
++	/* 0035: -setViewport:'s rectangle { x, y, width, height }, NULL for the whole
++	 * attachment; APPENDED */
++	const double *viewport;
+ };
+ /* 0013 passlog: diagnostics only; air_metal.h says what each field is */
+ struct rwa_passlog {
+@@ -1337,6 +1340,10 @@ @interface RedwoodMetalWork : NSObject {
+ 	 * it or gone. hasScissor NO is no rectangle, and so is sweetmetal_noscissor=1. */
+ 	unsigned scissor[4];
+ 	BOOL hasScissor;
++	/* 0035: the viewport rectangle, a copy for the same reason. hasViewport NO is the
++	 * whole attachment, and always so without sweetx bit 0x40. */
++	double viewport[4];
++	BOOL hasViewport;
+ 	unsigned primitive, vertexStart, vertexCount;
+ 	/* the index buffer of an indexed draw and the three numbers that come with it in
+ 	 * the same Metal call; indexBuffer nil is -drawPrimitives:, and then vertexCount
+@@ -6528,6 +6535,7 @@ - (BOOL)runDraw:(RedwoodMetalWork *)work why:(char *)why size:(size_t)size
+ 		.scissor = work->hasScissor ? work->scissor : NULL,
+ 		.discard_color_mask = work->discardColorMask,   /* 0020 */
+ 		.discard_depth = work->discardsDepth,
++		.viewport = work->hasViewport ? work->viewport : NULL,   /* 0035 */
+ 	};
+ 
+ 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
+@@ -7275,6 +7283,8 @@ @implementation RedwoodMetalRenderEncoder {
+ 	BOOL _hasDepthRange;
+ 	unsigned _scissor[4];          /* -setScissorRect:, { x, y, width, height } */
+ 	BOOL _hasScissor;              /* NO until one is set: the whole attachment */
++	double _viewport[4];           /* 0035: { originX, originY, width, height } */
++	BOOL _hasViewport;             /* 0035: set only with sweetx bit 0x40 */
+ 	id _vertexBuffers[RW_MAX_BUFFERS];
+ 	NSUInteger _vertexBufferOffsets[RW_MAX_BUFFERS];
+ 	id _fragmentBuffers[RW_MAX_BUFFERS];
+@@ -7483,9 +7493,7 @@ - (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index
+ }
+ 
+ /*
+- * The viewport, of which exactly one half is served and the other half is declined, and the
+- * split is the contract's: rwa_draw carries znear and zfar and carries no rectangle, because
+- * the library's draw always covers the whole attachment.
++ * The viewport: its depth range always, its rectangle with sweetx bit 0x40 (metal 0035).
+  *
+  * The depth range half is not a convenience either. It is the only thing in Metal that moves
+  * a quad in z through this driver -- the generated vertex stage puts all four corners at
+@@ -7493,22 +7501,38 @@ - (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index
+  * is drawn is znear exactly. Without it every draw here would be at depth 0 and no depth
+  * test could ever be measured on the device.
+  *
+- * The rectangle half says so once, as it did before: a viewport silently ignored draws the
+- * right triangle in the wrong place.
++ * The rectangle half: CoreAnimation's blur halves into one texture, 232x80, 116x40 and 58x20
++ * at 0,0 of a 464x160 attachment, 911 such encoders in backboardd in one boot (0197a). With
++ * the bit the rectangle is encoder state that every later draw carries, copied into the draw
++ * as the scissor is, and the library maps clip space onto it. Without the bit nothing is
++ * stored, the draw covers the whole attachment as it always did, and the line that says so is
++ * rate-limited: a viewport silently ignored draws the right triangle in the wrong place.
+  */
+ - (void)setViewport:(MTLViewport)viewport
+ {
++	static unsigned long ignored;
+ 	id first = _colorCount > 0 ? _color[0] : _depth;
+ 	NSUInteger w = [first width], h = [first height];
++	unsigned long n;
+ 
+-	if ((viewport.originX != 0.0 || viewport.originY != 0.0 ||
++	if (rwd_sweetx() & RWD_SWEETX_VIEWPORT) {
++		RW_ONCE("viewport rectangles: passed to the library (sweetx bit 0x40)\n");
++		_viewport[0] = viewport.originX;
++		_viewport[1] = viewport.originY;
++		_viewport[2] = viewport.width;
++		_viewport[3] = viewport.height;
++		_hasViewport = YES;
++	} else if ((viewport.originX != 0.0 || viewport.originY != 0.0 ||
+ 	     (NSUInteger)viewport.width != w || (NSUInteger)viewport.height != h) &&
+ 	    !_complained) {
+-		rw_print("a viewport rectangle is not implemented (asked for "
+-		         "%gx%g at %g,%g of a %lux%lu attachment); the draw covers the whole "
+-		         "attachment\n", viewport.width, viewport.height, viewport.originX,
+-		         viewport.originY, (unsigned long)w, (unsigned long)h);
+ 		_complained = YES;
++		if ((n = rw_sweetx_rate(&ignored)) != 0) {
++			rw_print("a viewport rectangle is not implemented (asked for "
++			         "%gx%g at %g,%g of a %lux%lu attachment); the draw covers the "
++			         "whole attachment (time %lu; sweetx bit 0x40 serves it)\n",
++			         viewport.width, viewport.height, viewport.originX,
++			         viewport.originY, (unsigned long)w, (unsigned long)h, n);
++		}
+ 	}
+ 	_depthRange[0] = (float)viewport.znear;
+ 	_depthRange[1] = (float)viewport.zfar;
+@@ -7633,6 +7657,10 @@ - (void)recordDraw:(NSUInteger)primitive
+ 	for (unsigned i = 0; i < 4; i++) {
+ 		work->scissor[i] = _scissor[i];
+ 	}
++	work->hasViewport = _hasViewport;   /* 0035 */
++	for (unsigned i = 0; i < 4; i++) {
++		work->viewport[i] = _viewport[i];
++	}
+ 	work->primitive = (unsigned)primitive;
+ 	work->vertexStart = (unsigned)start;
+ 	work->vertexCount = (unsigned)count;

@@ -1,0 +1,486 @@
+From: limonetexd
+Subject: [PATCH 0188] sweet hardware: fixes for 0187 from its review, and sweethw=MASK
+
+The drivers of 0187 worked on the authors' kernel. Ours differs, and all of them now run together:
+- osfmk/arm/io_map.c: 32 MiB for permanent device mappings (was 8). Haptics, speaker amps and
+  Bluetooth map 3.3 MiB more on top of about 5; running out is a panic.
+- bsd/dev/sweet_rpmh.c: every vote waits for the lock (touch and the bus votes gave up at once: no
+  touch for the whole boot). sweet_gcc_vote(): one lock for the clock vote register that touch,
+  haptics, amps and Bluetooth each changed on their own.
+- bsd/dev/sweet_bt.c: a failed start no longer turns off the bus clocks of the amps; starts at 60 s
+  (was 30), after the touch driver's supply vote.
+- bsd/dev/sweet_pmem.c: the apps SMMU is only touched after its bus votes (a read without them stalls
+  the CPU for good); masks limited to the ADSP's streams; overlapping matches and freeing a buffer
+  the ADSP still maps are refused.
+- bsd/dev/sweet_audiohal.c: no thread without sweetvaudio.
+- bsd/dev/mem.c: "hwrun" added to the default sweetnull list (output of the Wi-Fi and speaker daemons).
+- pexpert/gen/bootargs.c: sweethw=MASK (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth) stands for the
+  ten arguments of 0147 and 0187, which do not fit in the boot line. An argument on the line wins.
+
+Without sweethw and the old arguments three things change: the size of the device map, touch's clock
+vote going through the shared lock, and supply votes that wait for each other instead of failing.
+
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 8e63e73..cecea1f 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -158,7 +158,7 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+  * SWEET: daemons started by launchd write stdout/stderr to /dev/null, and
+  * pointing a launchd job at /dev/console stops it from launching at all
+  * (backboardd, v8 image). Instead, what the processes named in boot-arg
+- * sweetnull (comma separated, default "backboardd,SpringBoard") write to
++ * sweetnull (comma separated, default "backboardd,SpringBoard,hwrun") write to
+  * /dev/null goes to the console (and so to the persistent log) as
+  * "|name| text". sweetnull=- turns it off.
+  */
+@@ -188,7 +188,8 @@ sweet_null_tee(char *name, size_t len)
+ {
+ 	if (!sweet_null_parsed) {
+ 		if (!PE_parse_boot_argn("sweetnull", sweet_null_names, sizeof(sweet_null_names))) {
+-			strlcpy(sweet_null_names, "backboardd,SpringBoard", sizeof(sweet_null_names));
++			/* 0188: hwrun = the Wi-Fi and speaker daemons' output (userland/hw/hwrun.c) */
++			strlcpy(sweet_null_names, "backboardd,SpringBoard,hwrun", sizeof(sweet_null_names));
+ 		}
+ 		/* 0178: the programs given OS_ACTIVITY_DT_MODE (kern_exec.c) write os_log to stderr */
+ 		if (!PE_parse_boot_argn("sweetoslog", sweet_oslog_names, sizeof(sweet_oslog_names))) {
+diff --git a/bsd/dev/sweet_amp.c b/bsd/dev/sweet_amp.c
+index 5f177b3..6e1a274 100644
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -31,6 +31,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
++extern uint32_t sweet_gcc_vote(vm_offset_t reg, uint32_t set, uint32_t clear);
+ void sweet_amp_init(void);
+ 
+ #define AMP_SE_PA        0x00890000u   /* QUP0 SE4: qupv3_se4_i2c, i2c@0x890000 */
+@@ -289,7 +290,7 @@ amp_clocks(void)
+ {
+ 	/* wrapper0 m_ahb/s_ahb/core/core2x (bits 6-9) and wrap0 s4 (bit 14); BT votes 6, 7 and s3 */
+ 	uint32_t mask = (0x0fu << 6) | (1u << 14);
+-	amp_wr(as.gcc, AMP_GCC_VOTE, amp_rd(as.gcc, AMP_GCC_VOTE) | mask);
++	(void)sweet_gcc_vote(as.gcc + AMP_GCC_VOTE, mask, 0);
+ 	uint32_t dfs = amp_rd(as.gcc, AMP_RCG + 0x14u);
+ 	uint32_t cfg = amp_rd(as.gcc, AMP_RCG + 4u);
+ 	printf("SWEET AMP: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
+diff --git a/bsd/dev/sweet_audiohal.c b/bsd/dev/sweet_audiohal.c
+index 8eafa12..8383049 100644
+--- a/bsd/dev/sweet_audiohal.c
++++ b/bsd/dev/sweet_audiohal.c
+@@ -162,7 +162,10 @@ sweet_audiohal_init(void)
+ 		return;
+ 	}
+ 	started = true;
+-	(void)PE_parse_boot_argn("sweetvaudio", &ah_mode, sizeof(ah_mode));
++	/* 0188: no argument, no thread. The move is on disk: sweetvaudio=0 undoes it, leaving the argument out does not. */
++	if (!PE_parse_boot_argn("sweetvaudio", &ah_mode, sizeof(ah_mode))) {
++		return;
++	}
+ 	thread_t th;
+ 	if (kernel_thread_start(ah_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+diff --git a/bsd/dev/sweet_bt.c b/bsd/dev/sweet_bt.c
+index b5a00ee..9432750 100644
+--- a/bsd/dev/sweet_bt.c
++++ b/bsd/dev/sweet_bt.c
+@@ -32,6 +32,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable);
++extern uint32_t sweet_gcc_vote(vm_offset_t reg, uint32_t set, uint32_t clear);
+ void sweet_bt_init(void);
+ struct bt_hci_ops {
+ 	bool (*tx)(const uint8_t *pkt, unsigned len);
+@@ -384,8 +385,7 @@ wl_wrv(vm_offset_t base, const char *name, uint32_t off, uint32_t val, uint32_t
+ static bool
+ wl_clocks_on(void)
+ {
+-	wl.vote_before = wl_rd(wl.gcc, GCC_VOTE_WRAP0);
+-	wl_wr(wl.gcc, GCC_VOTE_WRAP0, wl.vote_before | VOTE_M_AHB | VOTE_S_AHB | VOTE_S3);
++	wl.vote_before = sweet_gcc_vote(wl.gcc + GCC_VOTE_WRAP0, VOTE_M_AHB | VOTE_S_AHB | VOTE_S3, 0);
+ 	for (unsigned i = 0; i < 2000 && !wl_se_clocks_ok(); i++) {
+ 		delay(10);
+ 	}
+@@ -400,10 +400,8 @@ wl_clocks_on(void)
+ static void
+ wl_clocks_off(void)
+ {
+-	/* put back only the bits we added */
+-	uint32_t now = wl_rd(wl.gcc, GCC_VOTE_WRAP0);
+-	uint32_t add = (VOTE_M_AHB | VOTE_S_AHB | VOTE_S3) & ~wl.vote_before;
+-	wl_wr(wl.gcc, GCC_VOTE_WRAP0, now & ~add);
++	/* 0188: only our own engine's bit. The wrapper's AHB clocks also feed the speaker amps' bus (SE4). */
++	(void)sweet_gcc_vote(wl.gcc + GCC_VOTE_WRAP0, 0, VOTE_S3 & ~wl.vote_before);
+ }
+ 
+ /* ------------------------------------------------ TLMM: qup6 UART pins */
+@@ -2319,7 +2317,7 @@ out:
+ void
+ sweet_bt_init(void)
+ {
+-	unsigned stage = 0, delay_s = 30;
++	unsigned stage = 0, delay_s = 60;       /* 0188: was 30; after touch (45 s) has cast its supply vote */
+ 	thread_t thread;
+ 
+ 	if (wl.started) {
+diff --git a/bsd/dev/sweet_haptic.c b/bsd/dev/sweet_haptic.c
+index f4b3143..c8a964e 100644
+--- a/bsd/dev/sweet_haptic.c
++++ b/bsd/dev/sweet_haptic.c
+@@ -41,6 +41,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
++extern uint32_t sweet_gcc_vote(vm_offset_t reg, uint32_t set, uint32_t clear);
+ void sweet_haptic_init(void);
+ 
+ #define HAP_SE_PA        0x00a8c000u   /* QUP1 SE3 = global SE9 */
+@@ -300,7 +301,7 @@ hap_clocks(void)
+ {
+ 	/* wrapper1 core/core2x/m_ahb/s_ahb (bits 18-21) and wrap1 s3 (bit 25), as the touch driver votes s1 */
+ 	uint32_t mask = (0x0fu << 18) | (1u << 25);
+-	hap_wr(hs.gcc, HAP_GCC_VOTE, hap_rd(hs.gcc, HAP_GCC_VOTE) | mask);
++	(void)sweet_gcc_vote(hs.gcc + HAP_GCC_VOTE, mask, 0);
+ 	uint32_t dfs = hap_rd(hs.gcc, HAP_RCG + 0x14u);
+ 	uint32_t cfg = hap_rd(hs.gcc, HAP_RCG + 4u);
+ 	printf("SWEET HAPTIC: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index 4cec488..808d709 100755
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -75,6 +75,7 @@ struct pmem_rpmh {
+ 	uint32_t value[4];
+ };
+ #define PMEM_RPMH       _IOW('P', 5, struct pmem_rpmh)
++extern int sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y);
+ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+ 
+ /*
+@@ -115,6 +116,32 @@ static uint32_t pm_bounce[PAGE_SIZE / 4];
+ static LCK_GRP_DECLARE(sweet_pmem_grp, "sweet_pmem");
+ static LCK_MTX_DECLARE(sweet_pmem_lock, &sweet_pmem_grp);
+ 
++/* ---- 0206: apps-SMMU streams for the audio DSP ---- */
++#define SM_PA           0x15000000ULL
++static volatile uint32_t *sm_gr0, *sm_gr1, *sm_cbp[128];
++static uint32_t sm_nsmr, sm_ncb, sm_npage;
++static uint64_t sm_taken[2];
++static struct {
++	uint64_t pa, len;
++} sm_buf[4];                    /* 0188: what the ADSP's banks translate to; not freed while mapped */
++
++/*
++ * 0188: the apps SMMU is behind a bus path that only votes keep up (SN15, CN0); a read without them
++ * stalls the CPU for good. DC28088 recast them before each access (their 0152); so do we.
++ */
++static int
++sm_votes(void)
++{
++	int err = sweet_rpmh_bcm_vote("SN15", 1, 1);
++	if (!err) {
++		err = sweet_rpmh_bcm_vote("CN0", 1, 1);
++	}
++	if (err) {
++		printf("SWEET SMMU: bus votes failed (%d); the apps SMMU is not touched\n", err);
++	}
++	return err;
++}
++
+ /*
+  * Device mapping of the 2 MB window holding pa, from a small round-robin
+  * cache. ml_io_map's mappings are permanent (unmapping one panics) and come
+@@ -159,6 +186,12 @@ pm_rw(struct uio *uio, bool write)
+ 			err = EINVAL;
+ 			break;
+ 		}
++		if (pa >= SM_PA && pa < SM_PA + 0x100000) {
++			err = sm_votes();
++			if (err) {
++				break;
++			}
++		}
+ 		volatile uint32_t *r = pm_io(pa);
+ 		if (r == NULL) {
+ 			err = ENOMEM;
+@@ -300,12 +333,6 @@ pm_do_alloc(struct pmem_alloc *a)
+ 	return 0;
+ }
+ 
+-/* ---- 0206: apps-SMMU streams for the audio DSP ---- */
+-#define SM_PA           0x15000000ULL
+-static volatile uint32_t *sm_gr0, *sm_gr1, *sm_cbp[128];
+-static uint32_t sm_nsmr, sm_ncb, sm_npage;
+-static uint64_t sm_taken[2];
+-
+ static int
+ sm_map(void)
+ {
+@@ -374,9 +401,17 @@ sm_route(struct pmem_smmu *q, uint32_t mask, int cb)
+ 	for (uint32_t k = 0; k < q->nsid; k++) {
+ 		const uint32_t want = (1u << 31) | ((mask & 0x7fff) << 16) | (q->sid[k] & 0x7fff);
+ 		int slot = -1;
+-		for (uint32_t i = 0; i < sm_nsmr && slot < 0; i++) {
+-			if ((sm_gr0[(0x800 + 4 * i) / 4] & 0x80007fffu) == ((1u << 31) | q->sid[k])) {
+-				slot = (int)i;
++		for (uint32_t i = 0; i < sm_nsmr; i++) {
++			const uint32_t smr = sm_gr0[(0x800 + 4 * i) / 4];
++			if (!(smr >> 31)) {
++				continue;
++			}
++			if ((smr & 0x7fff) == q->sid[k]) {
++				slot = slot < 0 ? (int)i : slot;
++			} else if ((((smr & 0x7fff) ^ q->sid[k]) & ~(((smr >> 16) & 0x7fff) | mask) & 0x7fff) == 0) {
++				/* 0188: two matches for one stream are a fault, and this one belongs to somebody else */
++				printf("SWEET SMMU: ADSP %#x/%#x overlaps SMR%u %#x; refused\n", q->sid[k], mask, i, smr);
++				return EBUSY;
+ 			}
+ 		}
+ 		for (uint32_t i = 0; i < sm_nsmr && slot < 0; i++) {
+@@ -501,6 +536,13 @@ sm_translate(struct pmem_smmu *q)
+ 	if (!ok) {
+ 		return EIO;
+ 	}
++	for (unsigned i = 0; i < sizeof(sm_buf) / sizeof(sm_buf[0]); i++) {
++		if (sm_buf[i].len == 0) {
++			sm_buf[i].pa = q->pa;
++			sm_buf[i].len = q->len;
++			break;
++		}
++	}
+ 	q->cb = cb;
+ 	return sm_route(q, 0, cb);
+ }
+@@ -540,7 +582,14 @@ pm_smmu(struct pmem_smmu *q)
+ 			return EPERM;
+ 		}
+ 	}
+-	int err = sm_map();
++	if (q->mask & ~0xfu) {
++		printf("SWEET SMMU: refused mask %#x (only inside 0x1b20-0x1b2f)\n", q->mask);
++		return EPERM;
++	}
++	int err = sm_votes();
++	if (!err) {
++		err = sm_map();
++	}
+ 	if (err) {
+ 		return err;
+ 	}
+@@ -576,6 +625,17 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
+ 	case PMEM_FREE: {
+ 		uint64_t pa = *(uint64_t *)data;
+ 		err = ENOENT;
++		for (unsigned i = 0; i < sizeof(sm_buf) / sizeof(sm_buf[0]); i++) {
++			for (int k = 0; sm_buf[i].len && k < PMEM_LIST_MAX; k++) {
++				if (pm_alloc[k].va && pm_alloc[k].pa == pa && sm_buf[i].pa >= pa &&
++				    sm_buf[i].pa < pa + pm_alloc[k].size) {
++					err = EBUSY;    /* the ADSP can still write there */
++				}
++			}
++		}
++		if (err == EBUSY) {
++			break;
++		}
+ 		for (int i = 0; i < PMEM_LIST_MAX; i++) {
+ 			if (pm_alloc[i].va && pm_alloc[i].pa == pa) {
+ 				kmem_free(kernel_map, pm_alloc[i].va, (vm_size_t)pm_alloc[i].size);
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 302755a..a384ef8 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -53,6 +53,23 @@ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+ static uint32_t rh_db_size;
+ static unsigned rh_ncpt;
+ static unsigned rh_lock;
++
++/*
++ * 0188: every vote waits here, up to about 200 ms. Touch and the bus votes used to give up at once,
++ * and with Wi-Fi, the ADSP and Bluetooth voting too that would have meant no touch for the whole boot.
++ */
++static bool
++rh_enter(void)
++{
++	for (unsigned tries = 0; __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE); tries++) {
++		if (tries >= 200) {
++			printf("SWEET RPMH: lock held for 200 ms; vote not cast\n");
++			return false;
++		}
++		delay(1000);
++	}
++	return true;
++}
+ static bool rh_poisoned;
+ 
+ static uint32_t
+@@ -455,7 +472,7 @@ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ 		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_enter()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+@@ -524,12 +541,9 @@ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uin
+ 			return EPERM;
+ 		}
+ 	}
+-	/* 0187: under rh_lock like every other vote; Wi-Fi, the ADSP and Bluetooth now vote at the same time. */
+-	for (unsigned tries = 0; __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE); tries++) {
+-		if (tries >= 200) {
+-			return EBUSY;
+-		}
+-		delay(1000);
++	/* 0187: under rh_lock like every other vote */
++	if (!rh_enter()) {
++		return EBUSY;
+ 	}
+ 	int error = EPERM;
+ 	uint32_t address = 0;
+@@ -566,11 +580,8 @@ sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable)
+ 		printf("SWEET RPMH: BT rail vote %s %u mV %s refused\n", res ? res : "(null)", mv, enable ? "on" : "off");
+ 		return EPERM;
+ 	}
+-	for (unsigned tries = 0; __atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE); tries++) {
+-		if (tries >= 200) {
+-			return EBUSY;
+-		}
+-		delay(1000);
++	if (!rh_enter()) {
++		return EBUSY;
+ 	}
+ 	int error = EIO;
+ 	uint32_t address = 0;
+@@ -589,6 +600,27 @@ sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable)
+ 	return error;
+ }
+ 
++/*
++ * 0188: GCC's HLOS1 vote register (0x5200c) is shared by touch, haptics, the speaker amps and
++ * Bluetooth, each with its own mapping. One lock for the read-modify-write, or votes get lost.
++ */
++static LCK_GRP_DECLARE(sweet_gcc_grp, "sweet_gcc");
++static LCK_SPIN_DECLARE(sweet_gcc_lock, &sweet_gcc_grp);
++uint32_t sweet_gcc_vote(vm_offset_t reg, uint32_t set, uint32_t clear);
++uint32_t
++sweet_gcc_vote(vm_offset_t reg, uint32_t set, uint32_t clear)
++{
++	volatile uint32_t *r = (volatile uint32_t *)reg;
++	lck_spin_lock(&sweet_gcc_lock);
++	const uint32_t before = *r;
++	__asm__ volatile("dmb osh" ::: "memory");
++	*r = (before & ~clear) | set;
++	__asm__ volatile("dsb osh" ::: "memory");
++	(void)*r;       /* posted write done before another CPU touches the block it clocks */
++	lck_spin_unlock(&sweet_gcc_lock);
++	return before;
++}
++
+ /*
+  * Wi-Fi port 0132 (DC28088 0149): a bus (BCM) vote from the kernel. The apps
+  * SMMU (0x15000000) sits behind the bus path its downstream node votes (msm-bus
+@@ -607,7 +639,7 @@ sweet_rpmh_bcm_vote(const char *res, uint32_t x, uint32_t y)
+ 	    x > (memory ? 0x3fffu : 16u) || y > (memory ? 0x3fffu : 16u) || (!x && !y)) {
+ 		return EPERM;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++	if (!rh_enter()) {
+ 		return EBUSY;
+ 	}
+ 	int error = EIO;
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 5f5389f..bdda288 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -16,6 +16,7 @@
+ #include <pexpert/pexpert.h>
+ #include <mach/mach_time.h>
+ 
++extern uint32_t sweet_gcc_vote(vm_offset_t reg, uint32_t set, uint32_t clear);
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* Mach MIG declaration is not included by BSD's exported thread.h. */
+ extern kern_return_t thread_terminate(thread_t);
+@@ -139,7 +140,7 @@ touch_clocks(void)
+ {
+ 	/* Vote on only wrapper1 and SE7, preserving other clock users. */
+ 	uint32_t mask = (0x0fu << 18) | (1u << 23);
+-	touch_wr(st.gcc, TOUCH_GCC_VOTE, touch_rd(st.gcc, TOUCH_GCC_VOTE) | mask);
++	(void)sweet_gcc_vote(st.gcc + TOUCH_GCC_VOTE, mask, 0);
+ 	uint32_t dfs = touch_rd(st.gcc, TOUCH_RCG + 0x14u);
+ 	uint32_t cfg = touch_rd(st.gcc, TOUCH_RCG + 4u);
+ 	printf("SWEET TOUCH: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
+diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
+index 18ef2f0..c5bdb47 100644
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -62,7 +62,12 @@
+ 
+ extern vm_offset_t virtual_space_start;     /* Next available kernel VA */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* 0188: address space only. The drivers here map about 5 MiB for good; haptics, speaker and Bluetooth add 3 more. */
++#define IO_MAP_SIZE            (32ul << 20)
++#else
+ #define IO_MAP_SIZE            (8ul << 20)
++#endif
+ 
+ __startup_data static struct mach_vm_range io_range;
+ static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index c94c0eb..b895667 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -187,13 +187,52 @@ gotit:
+ 	return arg_found;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0188: the boot line holds 607 characters and the hardware of 0187 needs ten arguments, so
++ * sweethw=MASK stands for them: 1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth. An argument that is
++ * on the line itself wins. Only the kernel sees these; kern.bootargs shows the line as it was given.
++ */
++static boolean_t
++sweet_hw_default(const char *name, void *ptr, int max_len)
++{
++	static const struct {
++		uint32_t bit;
++		const char *on, *off;
++	} set[] = {
++		{ 1, "sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1", "" },
++		{ 2, "sweethaptic=3", "" },
++		/* the plug-in move is on disk: without the speaker bit it is undone */
++		{ 4, "sweetpmem=1 sweetamp=2 sweetvaudio=1", "sweetvaudio=0" },
++		{ 8, "sweetbt=1 sweetbtfast=1 sweetbtibs=1", "" },
++	};
++	uint32_t mask = 0;
++	if (strncmp(name, "sweet", 5) != 0 || strcmp(name, "sweethw") == 0 ||
++	    !PE_parse_boot_argn_internal(PE_boot_args(), "sweethw", &mask, sizeof(mask), FALSE)) {
++		return FALSE;
++	}
++	for (unsigned i = 0; i < sizeof(set) / sizeof(set[0]); i++) {
++		const char *args = (mask & set[i].bit) ? set[i].on : set[i].off;
++		if (PE_parse_boot_argn_internal((char *)(uintptr_t)args, name, ptr, max_len, FALSE)) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++#endif
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       sweet_hw_default(arg_string, arg_ptr, max_len);
++#else
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++#endif
+ }
+ 
+ boolean_t

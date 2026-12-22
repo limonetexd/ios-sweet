@@ -1,0 +1,43 @@
+diff --git a/phone/wifi/radio.c b/phone/wifi/radio.c
+index 5a5dd6b..4a1c6f0 100644
+--- a/phone/wifi/radio.c
++++ b/phone/wifi/radio.c
+@@ -91,7 +91,18 @@ int smmu_wlan_identity(void)
+ 	 * never touch the SMMU from here then. */
+ 	char args[1024] = "";
+ 	size_t len = sizeof(args) - 1;
+-	if (!sysctlbyname("kern.bootargs", args, &len, NULL, 0) && strstr(args, "sweetsmmuwlan=1")) {
++	const char *hw;
++	unsigned long mask = 0;
++	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0))
++		args[0] = 0;
++	if ((hw = strstr(args, "sweethw=")))	/* ios-sweet, xnu 0188: bit 0 stands for sweetsmmuwlan=1 and others */
++		mask = strtoul(hw + 8, NULL, 0);
++	if (!strstr(args, "sweetsmmuwlan=1") && !(mask & 1)) {
++		/* ios-sweet: the code below stalls a CPU of this phone for good, so it is never reached */
++		printf("smmu: the kernel did not set up the WLAN stream (sweethw=1 or sweetsmmuwlan=1); no Wi-Fi\n");
++		return -1;
++	}
++	{
+ 		printf("smmu: WLAN %#x/%#x stream programmed by the kernel at boot (sweetsmmuwlan=1); not touching the apps SMMU\n",
+ 		       WLAN_SID, WLAN_SID_MASK);
+ 		smmu_done = 1;
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index 686f245..218d932 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -965,9 +965,11 @@ static int auto_up(void)
+ 		fputs(now, f);
+ 		fclose(f);
+ 	}
+-	rename(WLAND_LOG, WLAND_LOG ".prev");
+-	if (freopen(WLAND_LOG, "a", stdout))
+-		dup2(fileno(stdout), 2);
++	if (!getenv("WLAND_STDOUT")) {	/* ios-sweet: hwrun keeps the log and copies it to the kernel's ring */
++		rename(WLAND_LOG, WLAND_LOG ".prev");
++		if (freopen(WLAND_LOG, "a", stdout))
++			dup2(fileno(stdout), 2);
++	}
+ 	setvbuf(stdout, NULL, _IONBF, 0);
+ 	printf("wland auto: boot %ld session %s, memory limit 2048 MB -> %d\n", (long)bt.tv_sec, uuid, mrc);
+ 	return up(0);

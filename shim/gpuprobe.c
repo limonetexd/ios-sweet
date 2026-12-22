@@ -734,7 +734,16 @@ static int oob(int set_bit, int ack_bit)
 /* ---- stage 3: zap shader through TrustZone PAS (qcom_scm + mdt_loader) ---- */
 
 #define PAS_GPU		13
-#define ZAP_REGION	0x97715000UL	/* sweet DT: gpu_region (pil_gpu_mem), 8K */
+/*
+ * sweet's live DT: gpu_region (pil_gpu_mem), reg = <0x97f15000 0x2000>. Its node is still named
+ * gpu_region@97715000, which we used until 2026-12-22: that address is inside pil_adsp_region
+ * (0x95700000 + 0x2600000), so the audio DSP's firmware would land on it. SHIM_ZAP_OLD brings it back.
+ */
+#ifdef SHIM_ZAP_OLD
+#define ZAP_REGION	0x97715000UL
+#else
+#define ZAP_REGION	0x97f15000UL
+#endif
 #define ZAP_SIZE	0x2000UL
 #define ZAP_META	(GMEM + 0xa0000)	/* metadata buffer TZ reads */
 #define SCM_PIL(cmd)	(0x42000000UL | (2u << 8) | (cmd))	/* SMC64 std call, SIP, svc PIL */

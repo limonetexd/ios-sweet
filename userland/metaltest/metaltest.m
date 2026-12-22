@@ -20,6 +20,7 @@
 #import <stdarg.h>
 #import <stdio.h>
 #import <string.h>
+#import <sys/sysctl.h>
 #import <time.h>
 #import <unistd.h>
 
@@ -1426,6 +1427,257 @@ t21(void)
 	return R_PASS;
 }
 
+/* boot-arg sweetx, read as the driver reads it: base 0, whole word, 0 when absent or malformed */
+static unsigned
+sweetx(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	for (const char *at = args; (at = strstr(at, "sweetx=")) != NULL; at += 7) {
+		if (at == args || at[-1] == ' ') {
+			char *end = NULL;
+			unsigned long v = strtoul(at + 7, &end, 0);
+			return end == at + 7 || (*end != '\0' && *end != ' ') || v > UINT32_MAX ? 0 : (unsigned)v;
+		}
+	}
+	return 0;
+}
+
+/*
+ * 29 (metal 0035, sweetx bit 0x40): a quad over all of clip space through a viewport must cover the
+ * rectangle and nothing else, and the pass's clear the rest. The half at 0,0 is what CoreAnimation's
+ * blur asks for; the second is off-centre in both axes; the third hangs over the top left corner;
+ * the last encoder sets none and draws everything. Every pixel is checked.
+ */
+static int
+t29(void)
+{
+	if (!(sweetx() & 0x40)) {
+		return skip("sweetx bit 0x40 is clear");
+	}
+	if (!g_q) {
+		return skip("no queue");
+	}
+	id<MTLRenderPipelineState> p = makePipe(@"fs_color", MTLPixelFormatInvalid, NO);
+	if (!p) {
+		return g_pr;
+	}
+	static const MTLViewport vps[3] = { { 0, 0, W / 2, H / 2, 0, 1 }, { 8, 4, 16, 12, 0, 1 },
+		{ -16, -8, 32, 32, 0, 1 } };
+	static const int want[4][4] = { { 0, 0, W / 2, H / 2 }, { 8, 4, 24, 16 }, { 0, 0, 16, 24 }, { 0, 0, W, H } };
+	const float col[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
+	for (int i = 0; i < 4; i++) {
+		id<MTLTexture> t = newTarget();
+		id<MTLCommandBuffer> cb = t ? [g_q commandBuffer] : nil;
+		id<MTLRenderCommandEncoder> e = cb ? beginPass(cb, t, MTLClearColorMake(0, 0, 1, 1), nil) : nil;
+		if (!e) {
+			return fail("render encoder nil");
+		}
+		[e setRenderPipelineState:p];
+		if (i < 3) {
+			[e setViewport:vps[i]];
+		}
+		if (!draw(e, kQuad, 4, MTLPrimitiveTypeTriangleStrip, col, 0.0f)) {
+			return R_FAIL;
+		}
+		[e endEncoding];
+		if (!finish(cb, "viewport quad")) {
+			return R_FAIL;
+		}
+		static uint8_t px[W * H * 4];
+		readTex(t, px, W, H);
+		for (int y = 0; y < H; y++) {
+			for (int x = 0; x < W; x++) {
+				BOOL in = x >= want[i][0] && x < want[i][2] && y >= want[i][1] && y < want[i][3];
+				if (!(in ? probe(px, W, x, y, 1, .5f, .25f, 1) : probe(px, W, x, y, 0, 0, 1, 1))) {
+					size_t n = strlen(g_why);
+					snprintf(g_why + n, sizeof(g_why) - n, " (case %d)", i);
+					return R_FAIL;
+				}
+			}
+		}
+	}
+	note("half at 0,0; {8,4,16,12}; over the corner; none after them");
+	return R_PASS;
+}
+
+/*
+ * 30 (metal 0036, sweetx bit 0x10000): a SpringBoard icon's surface, 'LA08' 75x144 with rows of 160
+ * bytes, which the kernel does not lend to the GPU. Sampled into a BGRA target and compared, then
+ * rewritten between IOSurfaceLock and IOSurfaceUnlock and sampled again through the same texture. The
+ * padding is painted too, so a wrong row length shears and fails.
+ */
+#define IW 75
+#define IH 144
+
+static uint8_t
+iconByte(int x, int y, int c, int salt)
+{
+	return (uint8_t)(x * 7 + y * 13 + c * 101 + (x ^ y) + salt);
+}
+
+static int
+iconPass(IOSurfaceRef s, id<MTLTexture> t, id<MTLRenderPipelineState> p, int salt, const char *what)
+{
+	IOSurfaceLock(s, 0, NULL);
+	uint8_t *base = IOSurfaceGetBaseAddress(s);
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	for (int y = 0; base && y < IH; y++) {
+		for (int x = 0; x < (int)(bpr / 2); x++) {
+			base[(size_t)y * bpr + (size_t)x * 2] = iconByte(x, y, 0, salt);
+			base[(size_t)y * bpr + (size_t)x * 2 + 1] = iconByte(x, y, 1, salt);
+		}
+	}
+	IOSurfaceUnlock(s, 0, NULL);
+	if (!base) {
+		return fail("IOSurface base address NULL");
+	}
+	id<MTLTexture> c = newTex(MTLPixelFormatBGRA8Unorm, IW, IH,
+		MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModeShared, NO);
+	id<MTLCommandBuffer> cb = c ? [g_q commandBuffer] : nil;
+	id<MTLRenderCommandEncoder> e = cb ? beginPass(cb, c, MTLClearColorMake(0, 0, 1, 1), nil) : nil;
+	if (!e) {
+		return fail("render encoder nil");
+	}
+	[e setRenderPipelineState:p];
+	[e setFragmentTexture:t atIndex:0];
+	if (!draw(e, kQuad, 4, MTLPrimitiveTypeTriangleStrip, NULL, 0.0f)) {
+		return R_FAIL;
+	}
+	[e endEncoding];
+	if (!finish(cb, what)) {
+		return R_FAIL;
+	}
+	static uint8_t px[IW * IH * 4];
+	readTex(c, px, IW, IH);
+	int bad = 0;
+	for (int y = 0; y < IH; y++) {
+		for (int x = 0; x < IW; x++) {
+			const uint8_t *g = px + (y * IW + x) * 4;
+			int dr = g[2] - iconByte(x, y, 0, salt), dg = g[1] - iconByte(x, y, 1, salt);
+			if ((dr < -1 || dr > 1 || dg < -1 || dg > 1 || g[0] != 0 || g[3] != 255) && bad++ == 0) {
+				fail("%s: px(%d,%d) BGRA %u,%u,%u,%u want 0,%u,%u,255", what, x, y, g[0], g[1],
+					g[2], g[3], iconByte(x, y, 1, salt), iconByte(x, y, 0, salt));
+			}
+		}
+	}
+	if (bad) {
+		size_t n = strlen(g_why);
+		snprintf(g_why + n, sizeof(g_why) - n, " (%d of %d wrong)", bad, IW * IH);
+		return R_FAIL;
+	}
+	return R_PASS;
+}
+
+static int
+t30(void)
+{
+	if (!(sweetx() & 0x10000)) {
+		return skip("sweetx bit 0x10000 is clear");
+	}
+	if (!g_q) {
+		return skip("no queue");
+	}
+	id<MTLRenderPipelineState> p = makePipe(@"fs_tex", MTLPixelFormatInvalid, NO);
+	if (!p) {
+		return g_pr;
+	}
+	NSDictionary *props = @{
+		(id)kIOSurfaceWidth : @(IW), (id)kIOSurfaceHeight : @(IH), (id)kIOSurfaceBytesPerElement : @2,
+		(id)kIOSurfaceBytesPerRow : @160, (id)kIOSurfacePixelFormat : @(0x4c413038u) /* 'LA08' */
+	};
+	IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	if (!s) {
+		return fail("IOSurfaceCreate nil");
+	}
+	size_t bpr = IOSurfaceGetBytesPerRow(s);
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+		width:IW height:IH mipmapped:NO];
+	d.usage = MTLTextureUsageShaderRead;
+	id<MTLTexture> t = [g_dev newTextureWithDescriptor:d iosurface:s plane:0];
+	int r;
+	if (!t) {
+		r = skip("texture nil (sweetmetal_smallfmt=1 missing? see the driver's line)");
+	} else {
+		r = iconPass(s, t, p, 1, "first");
+		if (r == R_PASS) {
+			r = iconPass(s, t, p, 90, "after a rewrite");
+		}
+	}
+	CFRelease(s);
+	if (r == R_PASS) {
+		note("rows of %lu%s; rewrite seen", (unsigned long)bpr,
+			bpr % 64 ? "" : " (the kernel rounded them: nothing was copied)");
+	}
+	return r;
+}
+
+/*
+ * 31 (metal 0044, sweetx bit 0x80000): horizontal lines through the middle of five rows, edge to
+ * edge, must fill exactly those rows. Without the bit the half width given to the GPU is 0: the lines
+ * are drawn all the same and the SKIP says how many of their pixels appeared, which is the
+ * measurement the bit exists for.
+ */
+static int
+t31(void)
+{
+	if (!g_q) {
+		return skip("no queue");
+	}
+	id<MTLRenderPipelineState> p = makePipe(@"fs_color", MTLPixelFormatInvalid, NO);
+	if (!p) {
+		return g_pr;
+	}
+	static const int rows[5] = { 0, 5, 20, 21, 63 };
+	Vtx v[10];
+	for (int i = 0; i < 10; i++) {
+		v[i] = (Vtx){ i & 1 ? 1 : -1, 1 - ((float)rows[i / 2] + 0.5f) * 2 / H, 0, 0 };
+	}
+	id<MTLTexture> t = newTarget();
+	id<MTLCommandBuffer> cb = t ? [g_q commandBuffer] : nil;
+	id<MTLRenderCommandEncoder> e = cb ? beginPass(cb, t, MTLClearColorMake(0, 0, 1, 1), nil) : nil;
+	if (!e) {
+		return fail("render encoder nil");
+	}
+	const float col[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
+	[e setRenderPipelineState:p];
+	if (!draw(e, v, 10, MTLPrimitiveTypeLine, col, 0.0f)) {
+		return R_FAIL;
+	}
+	[e endEncoding];
+	if (!finish(cb, "lines")) {
+		return R_FAIL;
+	}
+	static uint8_t px[W * H * 4];
+	readTex(t, px, W, H);
+	int missing = 0, extra = 0;
+	for (int y = 0; y < H; y++) {
+		BOOL in = NO;
+		for (int i = 0; i < 5; i++) {
+			in |= y == rows[i];
+		}
+		for (int x = 0; x < W; x++) {
+			BOOL drawn = probe(px, W, x, y, 1, .5f, .25f, 1);
+			missing += in && !drawn;
+			extra += !in && !probe(px, W, x, y, 0, 0, 1, 1);
+		}
+	}
+	char got[80];
+	snprintf(got, sizeof(got), "%d of %d line px missing, %d px outside", missing, 5 * W, extra);
+	if (!(sweetx() & 0x80000)) {
+		snprintf(g_why, sizeof(g_why), "sweetx bit 0x80000 is clear; %s", got);
+		return R_SKIP;
+	}
+	if (missing || extra) {
+		return fail("%s", got);
+	}
+	note("%d px in 5 rows, none outside", 5 * W);
+	return R_PASS;
+}
+
 typedef struct { const char *name; int (*fn)(void); unsigned timeout; } Test;
 
 int
@@ -1462,6 +1714,8 @@ main(int argc, char **argv)
 		{ "fwidth across a triangle edge", t25, 10 },
 		{ "A8/R8 texture, unaligned row", t26, 10 }, { "ASTC 4x4 void-extent", t27, 10 },
 		{ "texture over a buffer sees later write", t28, 10 },
+		{ "viewport rect", t29, 10 }, { "copied LA08 iosurface, rows of 160", t30, 10 },
+		{ "1 px lines", t31, 10 },
 	};
 	int counts[3];
 	int tmo_in_row;

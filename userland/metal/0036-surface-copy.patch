@@ -1,0 +1,1034 @@
+
+Subject: metal 0036: a copy of an IOSurface the kernel does not lend, under sweetx bit 0x10000
+
+The kernel refuses surfaces whose rows are not a multiple of 64 bytes (0xe00002c7). SpringBoard's
+'LA08' icons have rows of 160, 224, 480 and 736 and were missing; rounded by the kernel they were
+drawn sheared (0199n). After that refusal, for a texture that is only read (2D, one level, one
+sample), the driver makes an ordinary texture and fills it with the surface's real rows. It is
+filled again at a fragment or compute bind or as a blit's source, when IOSurfaceGetSeed has moved.
+Textures over one surface in one shape share one copy while any of them is alive. IOSurfaceLock is
+never called with the library's lock held. Known limits: a draw encoded earlier in an uncommitted
+buffer may see the newer picture; textures inside argument buffers are not refreshed; one plane only.
+Host test: drawable_test --refusals. Off: nil as before; only the refusal's wording is corrected.
+
+diff --git a/userland/src/drawable_test.c b/userland/src/drawable_test.c
+index 135626f..fc1887c 100644
+--- a/userland/src/drawable_test.c
++++ b/userland/src/drawable_test.c
+@@ -34,6 +34,7 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <IOSurface/IOSurfaceRef.h>
+ #include <dlfcn.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -148,6 +149,329 @@ put_surface_texel(IOSurfaceRef surface, unsigned x, unsigned y, uint32_t value)
+ 	*(uint32_t *)(base + (size_t)y * stride + (size_t)x * 4) = value;
+ }
+ 
++/*
++ * metal 0036: the copy of a surface the kernel does not lend, against a library that is a page of
++ * memory: rwd_copy_make and its refresh are run on real IOSurfaces with no GPU and no compiler
++ * library, so this runs with --refusals on any machine that has IOSurface.
++ */
++struct fake_texture {
++	struct rwd_texture_shape shape;
++	unsigned cpp;
++	uint8_t texels[];      /* packed */
++};
++static unsigned fake_made, fake_freed, fake_writes, fake_locked, fake_unlocked;
++static int fake_refuse;
++static pthread_mutex_t fake_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static struct rwa_texture *
++fake_create(struct rwa_device *device, const struct rwd_texture_shape *shape, char *why,
++	    size_t why_size)
++{
++	unsigned cpp = shape->pixel_format == 115 ? 8 : shape->pixel_format == 30 ? 2 :
++		       shape->pixel_format == 1 || shape->pixel_format == 10 ? 1 : 4;
++	struct fake_texture *t = calloc(1, sizeof(*t) + (size_t)shape->width * shape->height * cpp);
++
++	(void)device; (void)why; (void)why_size;
++	t->shape = *shape;
++	t->cpp = cpp;
++	fake_made++;
++	return (struct rwa_texture *)t;
++}
++
++static int
++fake_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
++	   const unsigned size[3], const void *bytes, size_t rows, char *why, size_t why_size)
++{
++	struct fake_texture *t = (struct fake_texture *)texture;
++	size_t least = (size_t)t->shape.width * t->cpp;
++
++	if (fake_refuse || level != 0 || layer != 0 || origin != NULL || size != NULL) {
++		snprintf(why, why_size, "the test's library refuses this write");
++		return -1;
++	}
++	for (unsigned y = 0; y < t->shape.height; y++) {
++		memcpy(t->texels + y * least, (const char *)bytes + y * rows, least);
++	}
++	fake_writes++;
++	return 0;
++}
++
++static void
++fake_destroy(struct rwa_texture *texture)
++{
++	fake_freed++;
++	free(texture);
++}
++
++static void fake_take(void) { pthread_mutex_lock(&fake_lock); fake_locked++; }
++static void fake_give(void) { fake_unlocked++; pthread_mutex_unlock(&fake_lock); }
++
++static const struct rwd_copy_ops fake_ops = { fake_create, fake_write, fake_destroy, fake_take,
++					      fake_give };
++
++/* `memory` NULL: the surface's own. rows as asked, whatever the pixel size likes */
++static IOSurfaceRef
++copy_surface(int width, int height, uint32_t fourcc, int cpp, int rows, void *memory)
++{
++	CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
++	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	const struct { CFStringRef key; int value; } entries[] = {
++		{ kIOSurfaceWidth, width }, { kIOSurfaceHeight, height },
++		{ kIOSurfacePixelFormat, (int)fourcc }, { kIOSurfaceBytesPerElement, cpp },
++		{ kIOSurfaceBytesPerRow, rows }, { kIOSurfaceAllocSize, rows * height },
++	};
++	IOSurfaceRef surface;
++
++	for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
++		CFNumberRef n = num(entries[i].value);
++
++		CFDictionarySetValue(props, entries[i].key, n);
++		CFRelease(n);
++	}
++	if (memory != NULL) {
++		long long at = (long long)(uintptr_t)memory;
++		CFNumberRef n = CFNumberCreate(NULL, kCFNumberLongLongType, &at);
++
++		CFDictionarySetValue(props, CFSTR("IOSurfaceAddress"), n);
++		CFRelease(n);
++	}
++	surface = IOSurfaceCreate(props);
++	CFRelease(props);
++	return surface;
++}
++
++static uint8_t
++copy_byte(unsigned x, unsigned y, unsigned salt)
++{
++	return (uint8_t)(x * 7 + y * 13 + (x ^ y) + salt);
++}
++
++/* every byte of every row, the padding too, so that a wrong row length cannot pass */
++static void
++copy_paint(IOSurfaceRef surface, unsigned salt)
++{
++	IOSurfaceLock(surface, 0, NULL);
++	uint8_t *base = IOSurfaceGetBaseAddress(surface);
++	size_t rows = IOSurfaceGetBytesPerRow(surface);
++
++	for (size_t y = 0; y < IOSurfaceGetHeight(surface); y++) {
++		for (size_t x = 0; x < rows; x++) {
++			base[y * rows + x] = copy_byte((unsigned)x, (unsigned)y, salt);
++		}
++	}
++	IOSurfaceUnlock(surface, 0, NULL);
++}
++
++static int
++copy_holds(const struct rwd_copy *copy, unsigned salt)
++{
++	const struct fake_texture *t = (const struct fake_texture *)copy->texture;
++	size_t least = (size_t)t->shape.width * t->cpp;
++
++	for (unsigned y = 0; y < t->shape.height; y++) {
++		for (unsigned x = 0; x < least; x++) {
++			if (t->texels[y * least + x] != copy_byte(x, y, salt)) {
++				return 0;
++			}
++		}
++	}
++	return 1;
++}
++
++static struct rwd_texture_shape
++copy_shape(unsigned format, unsigned width, unsigned height)
++{
++	return (struct rwd_texture_shape){ .pixel_format = format, .type = 2, .width = width,
++	    .height = height, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
++	    .usage = 1 };
++}
++
++struct copy_job {
++	IOSurfaceRef surface;
++	struct rwd_texture_shape shape;
++	int bad;
++};
++
++static void *
++copy_thread(void *argument)
++{
++	struct copy_job *job = argument;
++
++	for (unsigned i = 0; i < 2000; i++) {
++		char why[256];
++		int shared;
++		struct rwd_copy *copy = rwd_copy_make(&fake_ops, NULL, job->surface, &job->shape,
++		    &shared, why, sizeof(why));
++
++		if (copy == NULL || rwd_copy_refresh(copy, why, sizeof(why)) < 0) {
++			job->bad++;
++		}
++		if (copy != NULL) {
++			rwd_copy_release(copy);
++		}
++	}
++	return NULL;
++}
++
++static void
++copies(void)
++{
++	/* what the phone asked for, 2026-12-22, and the other formats the table serves */
++	static const struct { unsigned format; uint32_t fourcc; int cpp, width, height, rows, wrap; }
++	kinds[] = {
++		{ 30, 'LA08', 2, 75, 144, 160, 0 }, { 30, 'LA08', 2, 102, 144, 224, 0 },
++		{ 30, 'LA08', 2, 230, 186, 480, 0 }, { 30, 'LA08', 2, 360, 246, 736, 0 },
++		{ 80, 'BGRA', 4, 20, 20, 80, 0 }, { 81, 'BGRA', 4, 20, 20, 80, 0 },
++		{ 80, 'BGRA', 4, 1, 1, 16, 0 }, { 70, 'RGBA', 4, 9, 5, 48, 0 },
++		{ 71, 'RGBA', 4, 9, 5, 48, 0 }, { 1, 'A008', 1, 17, 9, 32, 0 },
++		{ 10, 'A008', 1, 17, 9, 32, 0 }, { 115, 'RGhA', 8, 526, 30, 4208, 1 },
++		{ 115, 'RGhA', 8, 788, 30, 6304, 1 },
++	};
++	char why[512];
++	int shared, small_was = rwd_small_formats;
++
++	rwd_small_formats = 1;
++	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
++		void *memory = NULL;
++
++		if (kinds[i].wrap) {
++			CHECK(posix_memalign(&memory, 16384, 16384 * 16) == 0, "memory to wrap");
++		}
++		IOSurfaceRef s = copy_surface(kinds[i].width, kinds[i].height, kinds[i].fourcc,
++		    kinds[i].cpp, kinds[i].rows, memory);
++		struct rwd_texture_shape shape = copy_shape(kinds[i].format,
++		    (unsigned)kinds[i].width, (unsigned)kinds[i].height);
++
++		if (s == NULL) {
++			printf("drawable_test: NOT MEASURED: no surface of format %u, rows %d\n",
++			    kinds[i].format, kinds[i].rows);
++			free(memory);
++			continue;
++		}
++		CHECK(IOSurfaceGetBytesPerRow(s) == (size_t)kinds[i].rows, "format %u: rows of "
++		    "%d were asked for and are %zu", kinds[i].format, kinds[i].rows,
++		    IOSurfaceGetBytesPerRow(s));
++		copy_paint(s, 1);
++		why[0] = 0;
++		struct rwd_copy *copy = rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why,
++		    sizeof(why));
++
++		CHECK(copy != NULL && !shared, "format %u %dx%d rows %d is copied (%s)",
++		    kinds[i].format, kinds[i].width, kinds[i].height, kinds[i].rows, why);
++		if (copy != NULL) {
++			unsigned writes = fake_writes;
++
++			CHECK(copy_holds(copy, 1) && copy->rows == (size_t)kinds[i].rows,
++			    "format %u rows %d: every texel, read at the surface's own rows",
++			    kinds[i].format, kinds[i].rows);
++			CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == 0 &&
++			    rwd_copy_refresh(copy, why, sizeof(why)) == 0 && fake_writes == writes,
++			    "an unchanged surface is not read again");
++			copy_paint(s, 90);
++			CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == 1 &&
++			    copy_holds(copy, 90) && fake_writes == writes + 1,
++			    "a surface written between lock and unlock is read again, once");
++			CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == 0,
++			    "and reading it did not move its seed");
++			rwd_copy_release(copy);
++		}
++		CHECK(IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) != 0,
++		    "no read lock is left on the surface");
++		CFRelease(s);
++		free(memory);
++	}
++	CHECK(fake_made == fake_freed, "every copy's texture is destroyed (%u of %u)", fake_freed,
++	    fake_made);
++
++	/* one copy per surface and shape while any texture made from it is alive */
++	IOSurfaceRef s = copy_surface(75, 144, 'LA08', 2, 160, NULL);
++	CHECK(s != NULL, "an 'LA08' surface with rows of 160");
++	if (s != NULL) {
++		struct rwd_texture_shape shape = copy_shape(30, 75, 144), other = shape;
++		unsigned made = fake_made, freed = fake_freed;
++
++		copy_paint(s, 3);
++		struct rwd_copy *a = rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why,
++		    sizeof(why));
++		CHECK(a != NULL && !shared, "the first texture makes the copy");
++		copy_paint(s, 4);
++		struct rwd_copy *b = rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why,
++		    sizeof(why));
++		CHECK(a == b && shared && fake_made == made + 1 && copy_holds(b, 4),
++		    "the second shares it, with the surface as it is now");
++		other.usage = 0;
++		struct rwd_copy *c = rwd_copy_make(&fake_ops, NULL, s, &other, &shared, why,
++		    sizeof(why));
++		CHECK(c != NULL && c != a && !shared, "another shape gets its own");
++		rwd_copy_release(a);
++		CHECK(fake_freed == freed, "one use left: still there");
++		CHECK(rwd_copy_refresh(b, why, sizeof(why)) == 0 && copy_holds(b, 4), "and right");
++
++		copy_paint(s, 5);
++		fake_refuse = 1;
++		CHECK(rwd_copy_refresh(b, why, sizeof(why)) == -1 && copy_holds(b, 4),
++		    "a refresh that fails says so and keeps the old picture");
++		fake_refuse = 0;
++		CHECK(rwd_copy_refresh(b, why, sizeof(why)) == 1 && copy_holds(b, 5),
++		    "and the next one tries again");
++		rwd_copy_release(b);
++		rwd_copy_release(c);
++		CHECK(fake_freed == freed + 2, "the last use destroys it");
++		a = rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why, sizeof(why));
++		CHECK(a != NULL && !shared, "and a texture made after that starts a new one");
++		if (a != NULL) {
++			rwd_copy_release(a);
++		}
++
++		/* the refusals, each with nothing left behind */
++		made = fake_made - fake_freed;
++		other = copy_shape(30, 80, 144);
++		why[0] = 0;
++		CHECK(rwd_copy_make(&fake_ops, NULL, s, &other, &shared, why, sizeof(why)) == NULL,
++		    "a descriptor of another size is refused");
++		printf("drawable_test: copy size      -> %s\n", why);
++		other = copy_shape(80, 75, 144);
++		why[0] = 0;
++		CHECK(rwd_copy_make(&fake_ops, NULL, s, &other, &shared, why, sizeof(why)) == NULL,
++		    "a descriptor of another format is refused");
++		printf("drawable_test: copy format    -> %s\n", why);
++		other = copy_shape(500, 75, 144);
++		CHECK(rwd_copy_make(&fake_ops, NULL, s, &other, &shared, why, sizeof(why)) == NULL,
++		    "a two-plane format is refused");
++		fake_refuse = 1;
++		CHECK(rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why, sizeof(why)) == NULL,
++		    "a copy that cannot be filled is not handed out");
++		fake_refuse = 0;
++		CHECK(rwd_copy_make(&fake_ops, NULL, NULL, &shape, &shared, why, sizeof(why)) == NULL,
++		    "nor one of no surface");
++		CHECK(fake_made - fake_freed == made, "and no texture is left behind");
++		CHECK(IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) != 0, "nor a read lock");
++
++		/* four threads making, refreshing and dropping while the surface is rewritten */
++		pthread_t threads[4];
++		struct copy_job jobs[4];
++
++		for (unsigned i = 0; i < 4; i++) {
++			jobs[i] = (struct copy_job){ s, shape, 0 };
++			pthread_create(&threads[i], NULL, copy_thread, &jobs[i]);
++		}
++		for (unsigned i = 0; i < 200; i++) {
++			copy_paint(s, i);
++		}
++		for (unsigned i = 0; i < 4; i++) {
++			pthread_join(threads[i], NULL);
++			CHECK(jobs[i].bad == 0, "thread %u: %d of 2000 rounds failed", i, jobs[i].bad);
++		}
++		CFRelease(s);
++	}
++	/* the lock is taken around the library calls alone, and always given back */
++	CHECK(fake_made == fake_freed && fake_locked == fake_unlocked,
++	    "all of it is given back (%u textures of %u, %u locks of %u)", fake_freed, fake_made,
++	    fake_unlocked, fake_locked);
++	printf("drawable_test: copies: %u textures, %u fills\n", fake_made, fake_writes);
++	rwd_small_formats = small_was;
++}
++
+ /*
+  * The cases the bridge owes a named refusal, run without a GPU and without a surface so that
+  * they can be read on any boot. Each is a mistake a caller can really make: CoreAnimation
+@@ -370,6 +694,7 @@ main(int argc, char **argv)
+ 
+ 	if (argc > 1 && strcmp(argv[1], "--refusals") == 0) {
+ 		refusals();
++		copies();   /* 0036 */
+ 		printf("drawable_test: %d of %d checks failed\n", failed, checks);
+ 		return failed ? 1 : 0;
+ 	}
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index f76a16e..1dca888 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -24,6 +24,7 @@
+ #define REDWOOD_DRAWABLE_H
+ 
+ #include <IOKit/IOKitLib.h>
++#include <pthread.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+@@ -84,7 +85,8 @@ void rwd_gpu_close(io_connect_t connection);
+  * one this client already has for that surface) and must be paired with kDrmGemClose on
+  * `handle` when the drawable is released.
+  *
+- * Both fill every out field of `surface` from the kernel. Both: 0, or -1 and a sentence.
++ * Both fill every out field of `surface` from the kernel. Both: 0, or -1 and a sentence; 0036:
++ * `describe` answers RWD_NOT_LENT instead of -1, with its sentence, for kIOReturnUnsupported.
+  *
+  * kIOReturnUnsupported from `take` has one named cause and it is worth telling apart from
+  * the rest: a surface built around memory the process already had (IOSurfaceAddress) is
+@@ -94,6 +96,7 @@ void rwd_gpu_close(io_connect_t connection);
+  * has a parameter to pass memory in -- but a surface handed to us by an application might
+  * be, so the sentence says which it was.
+  */
++#define RWD_NOT_LENT (-2)
+ int rwd_surface_describe(io_connect_t connection, uint32_t surfaceID,
+ 			 struct rwd_surface *surface, char *why, size_t why_size);
+ int rwd_surface_take(io_connect_t connection, uint32_t surfaceID,
+@@ -176,6 +179,7 @@ extern int rwd_small_formats;
+ #define RWD_SWEETX_SHAPELOG 0x10u   /* 0033: A8/R8/R32F textures and path pipelines logged */
+ #define RWD_SWEETX_EXCLOG   0x20u   /* 0034: an uncaught exception's reason logged */
+ #define RWD_SWEETX_VIEWPORT 0x40u   /* 0035: -setViewport:'s rectangle reaches the library */
++#define RWD_SWEETX_SURFCOPY 0x10000u /* 0036: a copy of a surface the kernel does not lend */
+ extern long rwd_sweetx_bits;
+ unsigned rwd_sweetx(void);
+ unsigned rwd_sweetx_parse(const char *boot_args);
+@@ -235,6 +239,60 @@ struct rwa_texture *rwd_texture_for_surface(struct rwa_device *mesa_device, void
+ 					    struct rwd_surface *took,
+ 					    char *why, size_t why_size);
+ 
++/*
++ * metal 0036 (boot-arg sweetx bit 0x10000, default off): a texture that is a COPY of a surface
++ * the GPU cannot take. The kernel lends a surface's memory only when its rows are a multiple of
++ * 64 bytes (kernel rule 0099) and answers kIOReturnUnsupported for the rest: SpringBoard's 'LA08'
++ * icons have rows of 160, 224, 480 and 736 bytes. After such a refusal rwd_texture_for_surface
++ * answers NULL as ever and leaves RWD_COPYABLE in `took->handle`; every other failure leaves 0.
++ *
++ * rwd_copy_make makes an ordinary texture of the library's and fills it through the processor
++ * with the row length the surface really has. One copy serves every texture made over the same
++ * surface in the same shape while any of them is alive (rwd_copy_release drops one use): the
++ * window server asked for one 1x1 surface about 1000 times a second. rwd_copy_refresh fills it
++ * again only when IOSurfaceGetSeed has moved since the last fill.
++ *
++ * Locks, in the order they are taken: the copy's own (one fill at a time), IOSurfaceLock,
++ * then `ops->lock` (the library's) around the library call alone. IOSurfaceLock may wait for
++ * another process and is never called with the library's lock held, so rwd_copy_make and
++ * rwd_copy_refresh must not be either. rwd_copy_release may be.
++ */
++#define RWD_COPYABLE 0xfffffffeu
++
++struct rwd_copy_ops {
++	struct rwa_texture *(*texture_create)(struct rwa_device *,
++					      const struct rwd_texture_shape *, char *, size_t);
++	int (*texture_write)(struct rwa_texture *, unsigned level, unsigned layer,
++			     const unsigned origin[3], const unsigned size[3], const void *bytes,
++			     size_t bytes_per_row, char *, size_t);
++	void (*texture_destroy)(struct rwa_texture *);
++	void (*lock)(void);
++	void (*unlock)(void);
++};
++struct rwd_copy {
++	struct rwd_copy *next;
++	unsigned uses;                    /* under the table's lock, as is `next` */
++	const struct rwd_copy_ops *ops;
++	struct rwa_device *device;
++	void *iosurface;                  /* retained */
++	struct rwa_texture *texture;
++	struct rwd_texture_shape shape;   /* as asked for, before the XR stand-in */
++	uint32_t id, fourcc;
++	pthread_mutex_t fill;             /* one fill at a time; guards the fields below */
++	int filled;
++	uint32_t seed;                    /* the surface's when it was last read */
++	size_t rows;                      /* the surface's bytes per row */
++	uint64_t bytes;                   /* texel bytes one fill moves */
++};
++/* a copy with one use taken, or NULL and a sentence. *shared: an existing one was found */
++struct rwd_copy *rwd_copy_make(const struct rwd_copy_ops *ops, struct rwa_device *device,
++			       void *iosurface, const struct rwd_texture_shape *want, int *shared,
++			       char *why, size_t why_size);
++/* 1 when it was filled again, 0 when the surface has not changed, -1 and a sentence when the
++ * surface could not be read (the copy keeps what it held and the next call tries again) */
++int rwd_copy_refresh(struct rwd_copy *copy, char *why, size_t why_size);
++void rwd_copy_release(struct rwd_copy *copy);
++
+ /*
+  * There is deliberately NO release call here. The buffer a surface's memory becomes belongs
+  * to freedreno's table of buffers from the moment the library imports it, and
+diff --git a/userland/src/redwooddrawable.m b/userland/src/redwooddrawable.m
+index 0ee57e8..3e69cde 100644
+--- a/userland/src/redwooddrawable.m
++++ b/userland/src/redwooddrawable.m
+@@ -66,9 +66,13 @@
+ 
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <IOKit/IOKitLib.h>
++#include <IOSurface/IOSurfaceRef.h>   /* 0036: the calls' types only; nothing links to it */
++#include <dispatch/dispatch.h>
+ #include <dlfcn.h>
++#include <pthread.h>
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
+ 
+@@ -187,20 +191,22 @@
+ 		 * Two of these answers mean something nameable and the rest do not, so only
+ 		 * those two are translated. kIOReturnNotFound (0xe00002f0) is a surface ID the
+ 		 * kernel's table does not hold -- a surface from another process that was never
+-		 * made shareable, or one already released. kIOReturnUnsupported (0xe00002c7) has
+-		 * exactly one cause here (RedwoodGPU.cpp:830): the surface was built around
+-		 * memory the process already had, which is neither whole pages nor in rows the
+-		 * GPU takes.
++		 * made shareable, or one already released. kIOReturnUnsupported (0xe00002c7) is
++		 * the kernel's rule for what the GPU can take (0099, 0177): one plane, an element
++		 * size it shares, rows a multiple of 64 bytes, and not memory the process already
++		 * had. 0036: it is told apart in the answer too, because such a surface can still
++		 * be read by the processor.
+ 		 */
+ 		rwd_say(why, why_size, "the kernel would not %s surface %u: %#x%s", what,
+ 		    surface->surface, result,
+ 		    result == kIOReturnUnsupported
+-			? " (that surface wraps memory of the process's own; the GPU cannot "
+-			  "take such memory as a buffer)"
++			? " (the GPU cannot take it: rows not a multiple of 64 bytes, a "
++			  "pixel size or planes the kernel does not share, or memory of the "
++			  "process's own)"
+ 			: result == kIOReturnNotFound
+ 			    ? " (no surface of that ID in the kernel's table)"
+ 			    : "");
+-		return -1;
++		return result == kIOReturnUnsupported ? RWD_NOT_LENT : -1;
+ 	}
+ 	if (size < sizeof(reply)) {
+ 		rwd_say(why, why_size, "the kernel answered %zu bytes about surface %u, not %zu",
+@@ -747,7 +753,13 @@
+ 	 * pixelFormat, and the surface was made by CoreAnimation from the same two, but this
+ 	 * driver has seen neither of those steps and must not assume they agreed.
+ 	 */
+-	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
++	int described = rwd_surface_describe(connection, id, &surface, why, why_size);
++
++	if (described != 0) {
++		if (described == RWD_NOT_LENT && took != NULL) {
++			took->surface = id;
++			took->handle = RWD_COPYABLE;   /* 0036: read only with sweetx 0x10000 */
++		}
+ 		return NULL;
+ 	}
+ 	if (surface.width != want->width || surface.height != want->height) {
+@@ -804,6 +816,279 @@
+ 	return texture;
+ }
+ 
++/*
++ * metal 0036: a copy of a surface the kernel does not lend to the GPU (redwood_drawable.h). The
++ * whole of it but the Objective-C object is here, so that drawable_test can run it on any
++ * machine that has IOSurface, with no GPU.
++ *
++ * IOSurface's calls by dlsym for rwd_surface_id's reason: this bundle must load in a process
++ * that has no IOSurface.framework.
++ */
++static struct {
++	__typeof__(IOSurfaceLock) *lock;
++	__typeof__(IOSurfaceUnlock) *unlock;
++	__typeof__(IOSurfaceGetSeed) *seed;
++	__typeof__(IOSurfaceGetAllocSize) *alloc_size;
++	__typeof__(IOSurfaceGetPixelFormat) *pixel_format;
++	__typeof__(IOSurfaceGetPlaneCount) *plane_count;
++	__typeof__(IOSurfaceGetWidth) *width;
++	__typeof__(IOSurfaceGetHeight) *height;
++	__typeof__(IOSurfaceGetBaseAddress) *base;
++	__typeof__(IOSurfaceGetBytesPerRow) *rows;
++	__typeof__(IOSurfaceGetWidthOfPlane) *plane_width;
++	__typeof__(IOSurfaceGetHeightOfPlane) *plane_height;
++	__typeof__(IOSurfaceGetBaseAddressOfPlane) *plane_base;
++	__typeof__(IOSurfaceGetBytesPerRowOfPlane) *plane_rows;
++} rwd_io;
++
++static int
++rwd_io_ready(void)
++{
++	static dispatch_once_t once;
++	static int ready;
++
++	dispatch_once(&once, ^{
++		const struct { void **to; const char *name; } calls[] = {
++			{ (void **)&rwd_io.lock, "IOSurfaceLock" },
++			{ (void **)&rwd_io.unlock, "IOSurfaceUnlock" },
++			{ (void **)&rwd_io.seed, "IOSurfaceGetSeed" },
++			{ (void **)&rwd_io.alloc_size, "IOSurfaceGetAllocSize" },
++			{ (void **)&rwd_io.pixel_format, "IOSurfaceGetPixelFormat" },
++			{ (void **)&rwd_io.plane_count, "IOSurfaceGetPlaneCount" },
++			{ (void **)&rwd_io.width, "IOSurfaceGetWidth" },
++			{ (void **)&rwd_io.height, "IOSurfaceGetHeight" },
++			{ (void **)&rwd_io.base, "IOSurfaceGetBaseAddress" },
++			{ (void **)&rwd_io.rows, "IOSurfaceGetBytesPerRow" },
++			{ (void **)&rwd_io.plane_width, "IOSurfaceGetWidthOfPlane" },
++			{ (void **)&rwd_io.plane_height, "IOSurfaceGetHeightOfPlane" },
++			{ (void **)&rwd_io.plane_base, "IOSurfaceGetBaseAddressOfPlane" },
++			{ (void **)&rwd_io.plane_rows, "IOSurfaceGetBytesPerRowOfPlane" },
++		};
++
++		ready = 1;
++		for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
++			*calls[i].to = dlsym(RTLD_DEFAULT, calls[i].name);
++			if (*calls[i].to == NULL && ready) {
++				ready = 0;
++				printf("redwooddrawable: this process has no %s, so a surface "
++				       "cannot be copied\n", calls[i].name);
++			}
++		}
++	});
++	return ready;
++}
++
++/*
++ * The surface locked for reading, its first texel and its real row length; or -1, a sentence,
++ * and nothing left locked. What rwd_texture_for_surface checks against the kernel's description
++ * is checked here against the surface itself, because a refused surface was never described:
++ * the size and the format asked for, one plane, and that the last row ends inside the
++ * allocation. 0 is paired with rwd_io.unlock(surface, kIOSurfaceLockReadOnly, NULL).
++ */
++static int
++rwd_read_lock(IOSurfaceRef surface, uint32_t id, const struct rwd_texture_shape *want,
++	      const void **texels, size_t *row_bytes, uint32_t *seed, char *why, size_t why_size)
++{
++	unsigned bytes_per_pixel = 0;
++	uint32_t fourcc = 0, is;
++	size_t planes, width, height;
++
++	if (rwd_format_of_metal(want->pixel_format, &fourcc, &bytes_per_pixel, why,
++	    why_size) != 0) {
++		return -1;
++	}
++	planes = rwd_io.plane_count(surface);
++	if (planes > 1) {
++		rwd_say(why, why_size, "surface %u has %zu planes and a copy is made of one",
++		    id, planes);
++		return -1;
++	}
++	width = planes ? rwd_io.plane_width(surface, 0) : rwd_io.width(surface);
++	height = planes ? rwd_io.plane_height(surface, 0) : rwd_io.height(surface);
++	if (width != want->width || height != want->height || width == 0 || height == 0) {
++		rwd_say(why, why_size, "surface %u is %zux%zu and the descriptor asks for %ux%u",
++		    id, width, height, want->width, want->height);
++		return -1;
++	}
++	is = rwd_io.pixel_format(surface);
++	if (is != fourcc) {
++		rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is "
++		    "'%c%c%c%c'", id, (char)(is >> 24), (char)(is >> 16), (char)(is >> 8),
++		    (char)is, want->pixel_format, (char)(fourcc >> 24), (char)(fourcc >> 16),
++		    (char)(fourcc >> 8), (char)fourcc);
++		return -1;
++	}
++
++	IOReturn locked = rwd_io.lock(surface, kIOSurfaceLockReadOnly, seed);
++
++	if (locked != kIOReturnSuccess) {
++		rwd_say(why, why_size, "surface %u could not be locked for reading: %#x", id,
++		    locked);
++		return -1;
++	}
++
++	const char *whole = rwd_io.base(surface);
++	const char *base = planes ? rwd_io.plane_base(surface, 0) : whole;
++	size_t rows = planes ? rwd_io.plane_rows(surface, 0) : rwd_io.rows(surface);
++	uint64_t least = (uint64_t)width * bytes_per_pixel, size = rwd_io.alloc_size(surface);
++	uint64_t start = base >= whole ? (uint64_t)(base - whole) : UINT64_MAX;
++
++	/* the last row need only hold its texels; no product is formed that could wrap */
++	if (base == NULL || rows < least || start > size || size - start < least ||
++	    (height > 1 && (size - start - least) / (height - 1) < rows)) {
++		rwd_say(why, why_size, "surface %u cannot be read as %zux%zu texels of %u bytes: "
++		    "rows of %zu bytes in an allocation of %llu%s", id, width, height,
++		    bytes_per_pixel, rows, (unsigned long long)size,
++		    base == NULL ? ", not mapped here" : "");
++		rwd_io.unlock(surface, kIOSurfaceLockReadOnly, NULL);
++		return -1;
++	}
++	*texels = base;
++	*row_bytes = rows;
++	return 0;
++}
++
++/* the copies alive in this process, and the lock that guards the list and the use counts; no
++ * other lock is ever taken inside it */
++static struct rwd_copy *rwd_copies;
++static pthread_mutex_t rwd_copies_lock = PTHREAD_MUTEX_INITIALIZER;
++
++int
++rwd_copy_refresh(struct rwd_copy *copy, char *why, size_t why_size)
++{
++	IOSurfaceRef surface = (IOSurfaceRef)copy->iosurface;
++	const void *texels = NULL;
++	uint32_t seed = 0;
++	size_t rows = 0;
++	int rc;
++
++	pthread_mutex_lock(&copy->fill);
++	if (copy->filled && rwd_io.seed(surface) == copy->seed) {
++		pthread_mutex_unlock(&copy->fill);
++		return 0;
++	}
++	rc = rwd_read_lock(surface, copy->id, &copy->shape, &texels, &rows, &seed, why, why_size);
++	if (rc == 0) {
++		copy->ops->lock();
++		rc = copy->ops->texture_write(copy->texture, 0, 0, NULL, NULL, texels, rows, why,
++		    why_size);
++		copy->ops->unlock();
++		rwd_io.unlock(surface, kIOSurfaceLockReadOnly, NULL);
++	}
++	if (rc == 0) {
++		copy->filled = 1;
++		copy->seed = seed;   /* the lock's own: a write after it moves the seed again */
++		copy->rows = rows;
++	}
++	pthread_mutex_unlock(&copy->fill);
++	return rc == 0 ? 1 : -1;
++}
++
++/* everything but the use count and the list, which are the caller's */
++static void
++rwd_copy_free(struct rwd_copy *copy)
++{
++	if (copy->texture != NULL) {
++		copy->ops->lock();
++		copy->ops->texture_destroy(copy->texture);
++		copy->ops->unlock();
++	}
++	CFRelease((CFTypeRef)copy->iosurface);
++	pthread_mutex_destroy(&copy->fill);
++	free(copy);
++}
++
++void
++rwd_copy_release(struct rwd_copy *copy)
++{
++	pthread_mutex_lock(&rwd_copies_lock);
++	if (--copy->uses != 0) {
++		pthread_mutex_unlock(&rwd_copies_lock);
++		return;
++	}
++	for (struct rwd_copy **at = &rwd_copies; *at != NULL; at = &(*at)->next) {
++		if (*at == copy) {
++			*at = copy->next;
++			break;
++		}
++	}
++	pthread_mutex_unlock(&rwd_copies_lock);
++	rwd_copy_free(copy);
++}
++
++struct rwd_copy *
++rwd_copy_make(const struct rwd_copy_ops *ops, struct rwa_device *device, void *iosurface,
++	      const struct rwd_texture_shape *want, int *shared, char *why, size_t why_size)
++{
++	uint32_t id = rwd_surface_id(iosurface);
++	struct rwd_copy *copy;
++	unsigned bytes_per_pixel = 0;
++	uint32_t fourcc = 0;
++
++	*shared = 0;
++	if (id == 0 || !rwd_io_ready()) {
++		rwd_say(why, why_size, id == 0 ? "that surface has no ID"
++					       : "this process has no IOSurface calls");
++		return NULL;
++	}
++	/*
++	 * The ID names the surface for as long as the surface exists, and a copy in the list
++	 * holds a reference to it, so an ID found here cannot be another surface's. A copy whose
++	 * last use is being dropped is out of the list before its texture is destroyed.
++	 */
++	pthread_mutex_lock(&rwd_copies_lock);
++	for (copy = rwd_copies; copy != NULL; copy = copy->next) {
++		if (copy->id == id && copy->device == device && copy->ops == ops &&
++		    memcmp(&copy->shape, want, sizeof(*want)) == 0) {
++			copy->uses++;
++			break;
++		}
++	}
++	pthread_mutex_unlock(&rwd_copies_lock);
++	if (copy != NULL) {
++		*shared = 1;
++		/* a refusal here leaves what the other textures show; the bind says it */
++		(void)rwd_copy_refresh(copy, why, why_size);
++		return copy;
++	}
++
++	if (rwd_format_of_metal(want->pixel_format, &fourcc, &bytes_per_pixel, why,
++	    why_size) != 0) {
++		return NULL;
++	}
++	copy = calloc(1, sizeof(*copy));
++	if (copy == NULL) {
++		rwd_say(why, why_size, "no memory for the copy of surface %u", id);
++		return NULL;
++	}
++	copy->uses = 1;
++	copy->ops = ops;
++	copy->device = device;
++	copy->iosurface = (void *)CFRetain((CFTypeRef)iosurface);
++	copy->shape = *want;
++	copy->id = id;
++	copy->fourcc = fourcc;
++	copy->bytes = (uint64_t)want->width * want->height * bytes_per_pixel;
++	pthread_mutex_init(&copy->fill, NULL);
++
++	struct rwd_texture_shape lib_shape = *want;   /* 0025: the stand-in format, as the import */
++
++	lib_shape.pixel_format = rwd_xr_alias_format(want->pixel_format);
++	ops->lock();
++	copy->texture = ops->texture_create(device, &lib_shape, why, why_size);
++	ops->unlock();
++	if (copy->texture == NULL || rwd_copy_refresh(copy, why, why_size) < 0) {
++		rwd_copy_free(copy);
++		return NULL;
++	}
++	/* two threads may both get here for one surface: two copies, each right, one use each */
++	pthread_mutex_lock(&rwd_copies_lock);
++	copy->next = rwd_copies;
++	rwd_copies = copy;
++	pthread_mutex_unlock(&rwd_copies_lock);
++	return copy;
++}
++
+ /*
+  * metal 0029: the arithmetic of a texture layout (RedwoodTextureLayout in redwoodmetal.m), here so
+  * that drawable_test can run it on any machine.
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index 504b6b5..b830d81 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -1390,11 +1390,17 @@ @interface RedwoodMetalTexture : _MTLResource {
+ 	/* 0032: the buffer whose memory this texture is (retained), nil for every other texture */
+ 	id _buffer;
+ 	NSUInteger _bufferOffset, _bufferRows;
++	/* 0036: the copy of an IOSurface that _texture belongs to; NULL for every other texture */
++	struct rwd_copy *_copy;
+ }
+ @property (readonly) struct rwa_texture *mesaTexture;
+ - (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device
+ 			      texture:(struct rwa_texture *)texture
+ 				shape:(const struct rwa_texture_shape *)shape;
++/* 0036: a texture over one use of `copy`, which it takes (and gives back if it fails) */
++- (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device copy:(struct rwd_copy *)copy;
++/* 0036: called where a texture is bound for reading; fills a copy again if its surface changed */
++- (void)redwoodRefreshCopy;
+ /* 0032: set once, right after init, on a texture made over a buffer's memory */
+ - (void)redwoodSetBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)rows;
+ /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
+@@ -4350,6 +4356,89 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor
+  * API's own failure value, so a caller finds out by the rule Metal already has, rather than
+  * by a selector that does not exist. */
+ - (id)newFence                                      { return nil; }
++/*
++ * metal 0036 (boot-arg sweetx bit 0x10000, default off): what the kernel will not lend to the
++ * GPU is copied by the processor into an ordinary texture (redwooddrawable.m has the copy, its
++ * sharing and its locks). Only for a texture that is read and nothing else: a copy that is
++ * drawn into or written by a shader would never reach the surface, so those stay refused.
++ *
++ * The copy is filled again at -setFragmentTexture:, the compute encoder's -setTexture: and a
++ * blit's source, when the surface's seed has moved. Draws are replayed at -commit (0011), so a
++ * draw encoded earlier in a buffer not yet committed sees the newer picture too: early by a
++ * frame, not torn. A vertex texture is not bound by this driver at all, and a texture reached
++ * through an argument buffer is not refreshed.
++ */
++static struct rwa_texture *
++rw_copy_texture_create(struct rwa_device *device, const struct rwd_texture_shape *shape,
++		       char *why, size_t size)
++{
++	return mesa.texture_create(device, (const struct rwa_texture_shape *)shape, why, size);
++}
++static int
++rw_copy_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
++		      const unsigned origin[3], const unsigned extent[3], const void *bytes,
++		      size_t stride, char *why, size_t size)
++{
++	return mesa.texture_write(texture, level, layer, origin, extent, bytes, stride, why,
++				  size);
++}
++static void
++rw_copy_texture_destroy(struct rwa_texture *texture)
++{
++	mesa.texture_destroy(texture);
++}
++static void rw_copy_lock(void)   { rw_lib_lock(); }
++static void rw_copy_unlock(void) { rw_lib_unlock(); }
++
++static const struct rwd_copy_ops rw_copy_ops = {
++	.texture_create = rw_copy_texture_create,
++	.texture_write = rw_copy_texture_write,
++	.texture_destroy = rw_copy_texture_destroy,
++	.lock = rw_copy_lock,
++	.unlock = rw_copy_unlock,
++};
++_Static_assert(sizeof(struct rwd_texture_shape) == sizeof(struct rwa_texture_shape),
++	       "the two declarations of the texture shape differ");
++
++- (id)redwoodCopyOfSurface:(void *)surface shape:(const struct rwa_texture_shape *)shape
++{
++	static unsigned long refused, failed, made, found;
++	char why[256] = { 0 };
++	struct rwd_copy *copy;
++	unsigned long n;
++	int shared = 0;
++
++	if ((shape->usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0 ||
++	    shape->type != MTLTextureType2D || shape->sample_count > 1 ||
++	    shape->mip_levels > 1 || shape->array_length > 1 || shape->depth > 1) {
++		if ((n = rw_sweetx_rate(&refused)) != 0) {
++			rw_print("surface copy: none for format %u, %ux%u, usage %#x (type %u, "
++				 "%u levels, %u samples): only a texture that is read, of one 2D "
++				 "level, is copied (time %lu)\n", shape->pixel_format,
++				 shape->width, shape->height, shape->usage, shape->type,
++				 shape->mip_levels, shape->sample_count, n);
++		}
++		return nil;
++	}
++	copy = rwd_copy_make(&rw_copy_ops, _mesa, surface,
++			     (const struct rwd_texture_shape *)shape, &shared, why, sizeof(why));
++	if (copy == NULL) {
++		if ((n = rw_sweetx_rate(&failed)) != 0) {
++			rw_print("surface copy: %s (time %lu)\n", why, n);
++		}
++		return nil;
++	}
++	if ((n = rw_sweetx_rate(shared ? &found : &made)) != 0) {
++		rw_print("surface copy: IOSurface %u %ux%u '%c%c%c%c' as format %u, rows of %zu "
++			 "-> %s (time %lu)\n", copy->id, shape->width, shape->height,
++			 (char)(copy->fourcc >> 24), (char)(copy->fourcc >> 16),
++			 (char)(copy->fourcc >> 8), (char)copy->fourcc, shape->pixel_format,
++			 copy->rows, shared ? "the copy it already has" : "a texture of our own",
++			 n);
++	}
++	return [[RedwoodMetalTexture alloc] initWithRedwoodDevice:self copy:copy];
++}
++
+ /*
+  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
+  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
+@@ -4395,6 +4484,13 @@ - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s pla
+ 				 texture != NULL ? took.rowBytes : 0, texture != NULL);
+ 	}
+ 	if (texture == NULL) {
++		if (took.handle == RWD_COPYABLE && (rwd_sweetx() & RWD_SWEETX_SURFCOPY)) {
++			id copied = [self redwoodCopyOfSurface:s shape:&shape];   /* 0036 */
++
++			if (copied != nil) {
++				return copied;
++			}
++		}
+ 		RW_AGAIN("no drawable: %s\n", why);
+ 		return nil;
+ 	}
+@@ -4930,9 +5026,51 @@ - (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device
+ 	return self;
+ }
+ 
++- (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device copy:(struct rwd_copy *)copy
++{
++	self = [super init];
++	if (self == nil) {
++		rwd_copy_release(copy);
++		return nil;
++	}
++	_owner = device;
++	_copy = copy;
++	_texture = copy->texture;
++	memcpy(&_shape, &copy->shape, sizeof(_shape));
++	return self;
++}
++
++- (void)redwoodRefreshCopy
++{
++	static unsigned long refreshes, failures;
++	static unsigned long long bytes;
++	char why[256] = { 0 };
++	unsigned long n;
++	int rc;
++
++	if (_copy == NULL) {
++		return;
++	}
++	rc = rwd_copy_refresh(_copy, why, sizeof(why));
++	if (rc > 0) {
++		unsigned long long total = __atomic_add_fetch(&bytes, _copy->bytes,
++							      __ATOMIC_RELAXED);
++
++		n = __atomic_add_fetch(&refreshes, 1, __ATOMIC_RELAXED);
++		if (n % 256 == 0) {
++			rw_print("surface copy: %lu refreshes, %llu bytes in all\n", n, total);
++		}
++	} else if (rc < 0 && (n = rw_sweetx_rate(&failures)) != 0) {
++		rw_print("surface copy: not refreshed, the old picture stays: %s (time %lu)\n",
++			 why, n);
++	}
++}
++
+ - (void)dealloc
+ {
+-	if (_texture != NULL) {
++	if (_copy != NULL) {
++		rwd_copy_release(_copy);   /* 0036: _texture goes with the copy's last use */
++	} else if (_texture != NULL) {
+ 		rw_lib_lock();
+ 		mesa.texture_destroy(_texture);
+ 		rw_lib_unlock();
+@@ -5217,6 +5355,17 @@ - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+ 
+ @end
+ 
++/* 0036: a texture is bound for reading, or is a blit's source. Never called with rw_lib_lock held:
++ * it may wait in IOSurfaceLock. Without sweetx bit 0x10000 there are no copies to refresh. */
++static void
++rw_refresh_copy(id texture)
++{
++	if ((rwd_sweetx() & RWD_SWEETX_SURFCOPY) &&
++	    [texture isKindOfClass:[RedwoodMetalTexture class]]) {
++		[(RedwoodMetalTexture *)texture redwoodRefreshCopy];
++	}
++}
++
+ @implementation RedwoodMetalSampler
+ 
+ - (instancetype)initWithRedwoodDevice:(RedwoodMetalDevice *)device
+@@ -7475,6 +7624,7 @@ - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index
+ 	if (index >= RW_MAX_BUFFERS) {
+ 		return;
+ 	}
++	rw_refresh_copy(texture);   /* 0036 */
+ 	_fragmentTextures[index] = texture;
+ 	if (index + 1 > _fragmentTextureCount) {
+ 		_fragmentTextureCount = (unsigned)index + 1;
+@@ -8788,6 +8938,7 @@ - (void)setTexture:(id)texture atIndex:(NSUInteger)index
+ 		         (unsigned long)index, RW_MAX_BUFFERS);
+ 		return;
+ 	}
++	rw_refresh_copy(texture);   /* 0036 */
+ 	_textures[index] = texture;
+ 	if (index + 1 > _highestTexture) {
+ 		_highestTexture = (unsigned)index + 1;
+@@ -9150,6 +9301,7 @@ - (void)copyFromTexture:(id)sourceTexture
+ 	if (sourceSize.width == 0 || sourceSize.height == 0 || sourceSize.depth == 0) {
+ 		return;   /* Metal: an empty region copies nothing */
+ 	}
++	rw_refresh_copy(sourceTexture);   /* 0036 */
+ 	RedwoodMetalWork *work = [[RedwoodMetalWork alloc] init];
+ 
+ 	work->blitOp = RW_BLIT_TEX_TEX;
+@@ -9264,6 +9416,7 @@ - (void)copyFromTexture:(id)sourceTexture
+ 	    !rw_blit_is_buffer(destinationBuffer, "destination")) {
+ 		return;
+ 	}
++	rw_refresh_copy(sourceTexture);   /* 0036 */
+ 	RedwoodMetalWork *work = [[RedwoodMetalWork alloc] init];
+ 
+ 	work->blitOp = RW_BLIT_TEX_BUF;

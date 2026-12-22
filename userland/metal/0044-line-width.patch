@@ -1,0 +1,242 @@
+
+Subject: metal 0044: 1 px lines under sweetx bit 0x80000, line draws in the shape log
+
+QuartzCore fills a CAShapeLayer with 1 px MTLPrimitiveTypeLine lines, and line_width was never set,
+so fd6_rasterizer.cc programs a half width of 0. A suspect for the missing Control Center icons, not
+proven. With the bit line_width is 1.0. With the shape log (bit 0x10) the first 64 line draws of a
+process are logged: label, vertices, scissor, attachments, target size, clear or load. Host test:
+air_metal_test --draw-lines, which checks placement only: softpipe draws widths 0 and 1 alike.
+Off: the rasterizer state is what it was, and nothing is logged.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index 8874615..7659753 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -591,6 +591,7 @@ bootarg_on(const char *key)
+  */
+ #define RWA_SWEETX_ASTC   0x04u   /* 0031: ASTC LDR textures */
+ #define RWA_SWEETX_BUFTEX 0x08u   /* 0032: a texture over a buffer's own memory */
++#define RWA_SWEETX_LINEWIDTH 0x80000u   /* 0044: line primitives are 1 pixel wide */
+ 
+ static unsigned
+ sweetx_bits(void)
+@@ -7353,6 +7354,12 @@ rwa_render_create(struct rwa_device *device,
+          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
+          .multisample = samples > 1 };
++   /* 0044 (boot-arg sweetx bit 0x80000, default off): Metal's lines are one pixel wide, and
++    * line_width was never set, so fd6_rasterizer.cc programs a half width of 0. Softpipe draws
++    * 0 and 1 by the same thin-line path and cannot show the difference. Without the bit the
++    * state is what it was. */
++   if (sweetx_bits() & RWA_SWEETX_LINEWIDTH)
++      rs.line_width = 1.0f;
+    render->rast = device->pipe->create_rasterizer_state(device->pipe, &rs);
+    /* And the same state with the scissor test on, which is the only bit a draw's
+     * rwa_draw.scissor changes. Two objects made here rather than one patched per draw:
+diff --git a/tools/mesa/air/air_metal_test.c b/tools/mesa/air/air_metal_test.c
+index 4ef13ae..b66deb4 100644
+--- a/tools/mesa/air/air_metal_test.c
++++ b/tools/mesa/air/air_metal_test.c
+@@ -6838,6 +6838,102 @@ run_viewport(const char *path)
+    return failed ? 1 : 0;
+ }
+ 
++/*
++ * 0044: horizontal 1 px lines, as QuartzCore fills a shape with them: MTLPrimitiveTypeLine and
++ * LineStrip through the middle of chosen rows, edge to edge, every texel read back. WHAT THIS
++ * CANNOT SAY: softpipe draws every width up to 1 by the same thin-line path, 0 included, so
++ * it passes with and without sweetx bit 0x80000. It checks that lines are drawn and where; the
++ * width is a question for the GPU (metaltest's line item).
++ *
++ *    vertex float4 ln_v(uint i [[vertex_id]], constant float4 *v [[buffer(0)]]) { return v[i]; }
++ *    fragment float4 ln_f() { return float4(1, 2, 3, 4); }
++ *
++ *   air_metal_test --draw-lines FILE.metallib   (with ln_v and ln_f in it)
++ */
++static int
++run_lines(const char *path)
++{
++   static const unsigned rows[] = { 0, 5, 20, 21, 47 };
++   enum { ROWS = sizeof(rows) / sizeof(rows[0]) };
++   setenv("RWA_SOFTWARE", "1", 0);
++   char why[WHY] = "", vname[256], fname[256];
++   struct rwa_device *device = rwa_device_open(why, sizeof(why));
++   if (!device) {
++      printf("air_metal_test: rwa_device_open: %s\n", why);
++      return 1;
++   }
++   struct metallib lib = { 0 };
++   const uint8_t *vcode = NULL, *fcode = NULL;
++   size_t vsize = 0, fsize = 0;
++   if (!load_metallib(path, &lib) ||
++       !find_function(&lib, "ln_v", vname, sizeof(vname), &vcode, &vsize) ||
++       !find_function(&lib, "ln_f", fname, sizeof(fname), &fcode, &fsize))
++      return 1;
++   struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1,
++                                     .color_format = { MTL_RGBA32_FLOAT } };
++   struct rwa_render_info info = { 0 };
++   struct rwa_render *render = rwa_render_create(device, vcode, vsize, "ln_v", fcode, fsize,
++                                                 "ln_f", &shape, &info, why, sizeof(why));
++   const struct rwa_texture_shape ts = {
++      .pixel_format = MTL_RGBA32_FLOAT, .type = MTL_TEXTURE_TYPE_2D, .width = SC_W,
++      .height = SC_H, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
++      .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_RENDER_TARGET,
++   };
++   struct rwa_texture *t = render ? rwa_texture_create(device, &ts, why, sizeof(why)) : NULL;
++   struct rwa_buffer *vbuf = t ? rwa_buffer_create(device, ROWS * 2 * 16, why, sizeof(why))
++                               : NULL;
++   if (!vbuf) {
++      printf("air_metal_test: lines: %s\n", why);
++      return 1;
++   }
++   float *v = rwa_buffer_map(vbuf);
++   for (unsigned i = 0; i < ROWS * 2; i++) {
++      const float p[4] = { i & 1 ? 1 : -1, 1 - (rows[i / 2] + 0.5f) * 2 / SC_H, 0, 1 };
++      memcpy(&v[4 * i], p, sizeof(p));
++   }
++   unsigned failed = 0;
++   for (unsigned strip = 0; strip < 2; strip++) {
++      /* a strip would join the rows, so it is one draw of one row: the second */
++      const float clear[4] = { -9, -9, -9, -9 }, drawn[4] = { 1, 2, 3, 4 };
++      const unsigned origin[3] = { 0, 0, 0 }, extent[3] = { SC_W, SC_H, 1 };
++      static float px[SC_W * SC_H * 4];
++      struct rwa_texture *c[1] = { t };
++      const struct rwa_draw draw = {
++         .color = c, .color_count = 1, .clear_color = clear,
++         .vertex = { .buffers = &vbuf, .buffer_count = 1 },
++         .primitive = strip ? 2 : 1 /* MTLPrimitiveTypeLineStrip : Line */,
++         .vertex_start = strip ? 2 : 0, .vertex_count = strip ? 2 : ROWS * 2,
++      };
++      if (rwa_render_draw(render, &draw, why, sizeof(why)) != 0 ||
++          rwa_texture_read(t, 0, 0, origin, extent, px, 0, why, sizeof(why)) != 0) {
++         printf("air_metal_test: lines: FAIL: %s\n", why);
++         return 1;
++      }
++      unsigned bad = 0, count = 0;
++      for (unsigned y = 0; y < SC_H; y++) {
++         bool in = false;
++         for (unsigned i = 0; i < ROWS; i++)
++            in = in || (y == rows[i] && (!strip || i == 1));
++         for (unsigned x = 0; x < SC_W; x++) {
++            const float *p = &px[4 * (y * SC_W + x)];
++            count += p[0] == 1;
++            if (memcmp(p, in ? drawn : clear, sizeof(clear)) != 0 && bad++ < 4)
++               printf("air_metal_test: lines: texel (%u,%u) is %g, wanted %g\n", x, y, p[0],
++                      in ? drawn[0] : clear[0]);
++         }
++      }
++      printf("air_metal_test: lines: %-12s %u texels %s\n", strip ? "line strip" : "lines",
++             count, bad ? "FAIL" : "PASS");
++      failed += bad != 0;
++   }
++   rwa_buffer_destroy(vbuf);
++   rwa_texture_destroy(t);
++   rwa_render_destroy(render);
++   rwa_device_close(device);
++   printf("air_metal_test: lines: %u failed (softpipe cannot show the width)\n", failed);
++   return failed ? 1 : 0;
++}
++
+ /*
+  * 0015: AN UNALIGNED CONSTANT BUFFER WITH NO air.buffer_size, in both upload modes. Each
+  * function reads `constant float4 *c [[buffer(0)]]`, bound at byte 20 of 2048 (softpipe
+@@ -7466,6 +7562,13 @@ main(int argc, char **argv)
+       }
+       return run_viewport(argv[2]);
+    }
++   if (argc >= 2 && !strcmp(argv[1], "--draw-lines")) {
++      if (argc != 3) {
++         fprintf(stderr, "usage: %s --draw-lines FILE.metallib\n", argv[0]);
++         return 2;
++      }
++      return run_lines(argv[2]);
++   }
+    if (argc >= 2 && !strcmp(argv[1], "--draw")) {
+       if (argc < 4) {
+          fprintf(stderr, "usage: air_metal_test --draw FILE.metallib FUNCTION "
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index 1dca888..2904a8c 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -180,6 +180,7 @@ extern int rwd_small_formats;
+ #define RWD_SWEETX_EXCLOG   0x20u   /* 0034: an uncaught exception's reason logged */
+ #define RWD_SWEETX_VIEWPORT 0x40u   /* 0035: -setViewport:'s rectangle reaches the library */
+ #define RWD_SWEETX_SURFCOPY 0x10000u /* 0036: a copy of a surface the kernel does not lend */
++/* 0044: 0x80000 is the library's (air_metal.c RWA_SWEETX_LINEWIDTH): lines are 1 px wide */
+ extern long rwd_sweetx_bits;
+ unsigned rwd_sweetx(void);
+ unsigned rwd_sweetx_parse(const char *boot_args);
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index b830d81..5bbc70f 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -915,6 +915,34 @@
+ 		 made ? "" : ": ", made ? "" : why);
+ }
+ 
++/*
++ * metal 0044: a draw of lines (QuartzCore fills a CAShapeLayer with 1 px lines), the first 64 of
++ * the process and no more.
++ */
++static void
++rw_shape_lines(NSString *label, NSUInteger primitive, NSUInteger count, NSUInteger instances,
++	       const unsigned *scissor, unsigned attachments, NSUInteger width, NSUInteger height,
++	       BOOL clears)
++{
++	static unsigned said;
++	char rect[64] = "none";
++	unsigned n = __atomic_load_n(&said, __ATOMIC_RELAXED);
++
++	if (n >= 64 || (n = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED)) >= 64) {
++		return;
++	}
++	if (scissor != NULL) {
++		snprintf(rect, sizeof(rect), "%u,%u %ux%u", scissor[0], scissor[1], scissor[2],
++			 scissor[3]);
++	}
++	rw_print("shape: #%u of 64 %s: %.60s, %lu vertices x%lu, scissor %s, %u attachments, "
++		 "%lux%lu, %s\n", n + 1,
++		 primitive == MTLPrimitiveTypeLine ? "lines" : "line strip",
++		 label != nil ? [label UTF8String] : "(no label)", (unsigned long)count,
++		 (unsigned long)instances, rect, attachments, (unsigned long)width,
++		 (unsigned long)height, clears ? "clear" : "load");
++}
++
+ /*
+  * A BLEND LINE, deduplicated the way a repeated refusal is -- but on the CONTENT and not on
+  * the call site, which is the difference between this and RW_AGAIN above.
+@@ -7432,6 +7460,7 @@ @implementation RedwoodMetalRenderEncoder {
+ 	BOOL _hasDepthRange;
+ 	unsigned _scissor[4];          /* -setScissorRect:, { x, y, width, height } */
+ 	BOOL _hasScissor;              /* NO until one is set: the whole attachment */
++	BOOL _passClears;              /* 0044: the pass began with a colour clear; for the log */
+ 	double _viewport[4];           /* 0035: { originX, originY, width, height } */
+ 	BOOL _hasViewport;             /* 0035: set only with sweetx bit 0x40 */
+ 	id _vertexBuffers[RW_MAX_BUFFERS];
+@@ -7498,6 +7527,7 @@ - (instancetype)initWithRedwoodCommandBuffer:(RedwoodMetalCommandBuffer *)comman
+ 			_clearColors[i][2] = (float)c.blue;
+ 			_clearColors[i][3] = (float)c.alpha;
+ 			_clearColorMask |= 1u << i;
++			_passClears = YES;   /* 0044 */
+ 		} else if ([attachment loadAction] == MTLLoadActionDontCare &&
+ 			   [attachment texture] != nil) {
+ 			_discardColorMask |= 1u << i;   /* 0020 */
+@@ -7768,6 +7798,18 @@ - (void)recordDraw:(NSUInteger)primitive
+ 		         "this pass has no depth attachment, so those writes go nowhere\n");
+ 		_complained = YES;
+ 	}
++	if ((primitive == MTLPrimitiveTypeLine || primitive == MTLPrimitiveTypeLineStrip) &&
++	    rw_shape_on()) {   /* 0044: nothing without sweetx 0x10 */
++		id target = _colorCount > 0 && _color[0] != nil ? _color[0] : _depth;
++
++		/* the label is the framework's base class's, if it has one */
++		NSString *label = [_pipeline respondsToSelector:@selector(label)] ?
++				  [(id<MTLRenderPipelineState>)_pipeline label] : nil;
++
++		rw_shape_lines(label, primitive, count, instances,
++			       _hasScissor && rw_scissor_enabled() ? _scissor : NULL, _colorCount,
++			       [target width], [target height], _passClears);
++	}
+ 	work->render = _pipeline;
+ 	work->colorCount = _colorCount;
+ 	for (unsigned i = 0; i < _colorCount; i++) {
