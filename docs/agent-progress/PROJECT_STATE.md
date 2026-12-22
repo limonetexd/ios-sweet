@@ -34,5 +34,5 @@ Video (decoder, YUV compositing) needs its own audit and is `not-tested`.
 
 ## Handoff
 
-- Current phase and next step: `NEXT_PROMPT.md` (2026-12-22: upstream survey done, `UPSTREAM_SURVEY-2026-12-22.md`; direction A, B or C to be picked by the user; batch 0199 built but never booted; root on the phone unverified).
+- Current phase and next step: `NEXT_PROMPT.md` (2026-12-22: batch 0199 booted: no more lost drawn frames at @2x; Collections draws at native only; batch 0200 being written, `SPEC_BATCH_0200-2026-12-22.md`).
 - **Risk (still true):** donor license unresolved (`ios-topaz` none detected, `hackios` NOASSERTION; `hakios-metal/` is MIT). `tools/xnu-tree.sh:44-45` runs `git reset --hard` and `clean -fdx` in its `XNU_TREE` target (default `~/cxnu`), so never point it at this repository.

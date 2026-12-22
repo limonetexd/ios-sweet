@@ -1,45 +1,32 @@
-# Next: flash a known root, boot batch 0199, then batch 0200 (option A, pending the user's yes)
+# Next: finish batch 0200, flash it, boot it at @2x
 
-Read first: `UPSTREAM_SURVEY-2026-12-22.md` (what others finished, our gaps, options A/B/C). Older A/B results are only in
-the root `NOTES.md`: grep it before proposing a boot-arg (`ca_vbl` and `sweetfb_bind` were already tried there).
+Read first: `SPEC_BATCH_0200-2026-12-22.md` (what and why), the last two rows of `TEST_LOG.md` (boots 0199c and 0199n).
+Grep the root `NOTES.md` before proposing a boot-arg. Work continues on iOS 16.7 (option A of the survey).
+User, 2026-12-22: agent fan-outs are welcome; `CLAUDE.md` rules still apply. Tiny hitches at animation start: not now.
 
-State 2026-12-22 (research only; nothing booted or flashed that day):
-- Phone in fastboot (`f492cad9`). Its `userdata` is **unverified**: the 0199m flash started 2026-12-06 19:15 and no
-  result was recorded. Do not boot iOS from it before reflashing.
-- Never booted: 0198a, 0199m, 0199a. Not reviewed: xnu 0184, metal 0031-0034.
-- Kernel 0184 is built and its hash checked: `~/Developer/ios-sweet-work/kernel-0184/xnu-kernel/kernel.development.sweet`
-  (`3c3b25c8...`, CI 47683930304). The Mesa alias patch is inside `userland/metal/0032-buffer-texture.patch`
-  (donor path `tools/mesa/freedreno-alias.patch`); nothing is missing.
-- Images: `root/b2-0189.raw` (payload 0199 inside), `root/0199m.simg`, rollback `root/grow-test.raw`;
-  `shim/out/shim-boot-0199m.img` (`ed3a7d86...`, kernel 0183, `sweetx=0x3c`, `sweetgpu_share=31`).
-- User: no agent armies (usage limits); lead only, 1-2 cheap spawns.
+## State (2026-12-22, 15:45)
+- Phone: in fastboot, `userdata` = payload 0199 (26 of 26 chunks), good. Rollback `root/grow-test.raw`.
+- `gpu` on GitHub has xnu 0185 + 0186; kernel CI run **51085219460** (`gh run view`). Metal 0038 and `userland/fpfix` are in too.
+- Not to be booted: 0199a, 0199b, 0199v, 0199m (metal 0031 overflow with `sweetx` bit 0x04; fixed by metal 0038).
+- Everyday image today: `shim/out/shim-boot-0199d.img` (@2x, `sweetgpu_share=15 sweetx=0x3b`): no striped icons.
 
-## Step 0: the user picks A, B or C (survey section 7). The steps below are A.
+## In progress (agents; if they are gone, check the files and relaunch from the spec)
+- Metal 0035 (viewport, 0x40) and 0036 (surface copies, 0x10000), in the clone `~/Developer/ios-sweet-work/metal-build-0200`
+  (`donor` HEAD e25dd8d = 0001-0034). Output: `userland/metal/0035-*.patch`, `0036-*.patch`, new metaltest items.
+- Investigation: why CAShapeLayers of the `.ca` packages never draw (battery ones do). Read only.
 
-## Step 1: batch 0199 on the phone, user present
-1. Review the 0184 and 0031-0034 diffs. Build 0199a = the 0199m line with kernel 0184 and `sweetx=0x3f`.
-2. Flash with `tools/metal-flash-test.sh` (`b2-0189.raw`, image 0199m). Rung: needs-recovery-path. Product must be `sweet`,
-   rollback must exist. USB wedges after every flash (5 of 5): the user presses Power + Volume down.
-3. Boot 0199m (RAM). The user looks at: lock-screen and Control Center icons, wallpaper, widgets, thumbnails.
-   Icons that are diagonal or garbled where they were missing = xnu 0183's rounding shears them (survey section 4);
-   the log then has `rows A -> B (sweetgpu_share bit 16)`. Then use `sweetgpu_share=15` until batch 0200.
-4. Boot 0199a (RAM): `SWEET FTRACE` lines and the user's eye on scrolling. Then the same plus `ca_vbl=1`
-   (605 of 607 characters), for vsync on the current pipeline.
+## Steps
+1. Review 0035 and 0036 (`reviewer`, opus), then apply 0035, 0036, 0038 in `metal-build/donor`, and run
+   `tools/metal-build.sh ios`, `driver`, `test`, `payload`. `payload` now also carries `fpfix.dylib`.
+2. Download the kernel of run 51085219460, check it against its `SHA256SUMS`, build image 0200a at `SWEET_SCALE=2`:
+   the 0199c line with `sweetgpu_share=15 sweetx=0x7007f` (0x3f + viewport 0x40 + copies 0x10000 + fpfix 0x20000 +
+   luma 0x40000). Limit 607 characters. Unset `SWEET_SERIAL` for the image builder.
+3. Flash with `tools/metal-flash-test.sh` (standing approval; product `sweet`; rung needs-recovery-path). It now also adds
+   the @2x wallpaper bundles (`tools/root-wallpaper-2x.py`). USB wedges after every flash (6 of 6): the user holds
+   Power + Volume down.
+4. The user looks at: Collections wallpaper at @2x, Control Center icons, blur, Files > Browse. Log: `SWEET ENV`, `fpfix`,
+   `SWEET GPU: pll0` (L 0x43 = 1300 MHz PLL = 650 MHz GPU; 0x2c = 430), `busy=` in SWEET FTRACE, copy lines of 0036.
+5. TEST_LOG rows, then the next metal patches in the spec's order (0037, 0039 to 0043).
 
-## Step 2: batch 0200, one build, each fix behind its own `sweetx` bit
-1. Keep the client's surface row and give the GPU an aligned copy, refreshed when the surface changes: 6-key images with
-   32-byte rows, and the 8-byte (RGhA) surfaces of widgets and thumbnails. Replaces the rounding of 0182/0183.
-2. Frames: `SwapWait` waits until the frame has been read, with a time limit; present as soon as the GPU is done.
-   `SwapEnd` must still return at once. Decide after the 0199a trace.
-3. `newTextureViewWithPixelFormat:`: log callers, then a whole-texture view in another format.
-4. Shader disk cache: `-Dshader-cache`, a writable directory, and a size limit.
-5. Files: `fpfix`-style patch for `fileproviderd` only (MIT, record it in the ledger before importing).
-Not in 0200: cull mode, winding, fill mode, depth bias, blend colour, visibility result (metaltest items first).
-
-## Separate phases (each its own session)
-- Hardware from `gpu-dana` into `gpu`, one piece per phase: haptics (AW8624), Bluetooth, speaker, sleep, sensors, calls.
-  DC28088's code has no licence file: settle that first (survey section 6).
-- Wi-Fi (user, 2026-12-05). References: `gpu-dana`, `yofuness-sunfish/docs/features/wifi.md`.
-- Unexplained crashes: MapKit SnapshotService sig 11, driverkitd sig 9 (`RESEARCH_CRASH_CENSUS-2026-12-06.md`).
-
-Stop after each boot; TEST_LOG row; rewrite this file.
+## Later, each its own phase
+Haptics, sound, Bluetooth, Wi-Fi from `gpu-dana` (DC28088's code has no licence: ask first); MapKit SnapshotService sig 11.

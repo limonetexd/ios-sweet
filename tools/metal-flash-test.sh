@@ -11,6 +11,7 @@ mnt=$dir/m
 mkdir -p "$mnt"
 hdiutil attach -noverify -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$mnt" "$raw" > /dev/null
 rsync -rl --chmod=Du=rwx,Dgo=rx,Fu=rwx,Fgo=rx "$pay/" "$mnt/"
+python3 -I "$repo/tools/root-wallpaper-2x.py" "$mnt"   # Collections wallpapers at 750x1624 @2x
 sync
 hdiutil detach "$mnt" > /dev/null
 python3 -I "$repo/tools/raw2simg.py" "$raw" "$dir/$tag.simg"
