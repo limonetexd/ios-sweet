@@ -146,7 +146,7 @@ index f4b3143..c8a964e 100644
  	uint32_t cfg = hap_rd(hs.gcc, HAP_RCG + 4u);
  	printf("SWEET HAPTIC: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x\n",
 diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
-index 4cec488..808d709 100755
+index 4cec488..91f11e3 100755
 --- a/bsd/dev/sweet_pmem.c
 +++ b/bsd/dev/sweet_pmem.c
 @@ -75,6 +75,7 @@ struct pmem_rpmh {
@@ -237,21 +237,24 @@ index 4cec488..808d709 100755
  			}
  		}
  		for (uint32_t i = 0; i < sm_nsmr && slot < 0; i++) {
-@@ -501,6 +536,13 @@ sm_translate(struct pmem_smmu *q)
- 	if (!ok) {
+@@ -502,7 +537,15 @@ sm_translate(struct pmem_smmu *q)
  		return EIO;
  	}
-+	for (unsigned i = 0; i < sizeof(sm_buf) / sizeof(sm_buf[0]); i++) {
+ 	q->cb = cb;
+-	return sm_route(q, 0, cb);
++	const int err = sm_route(q, 0, cb);
++	for (unsigned i = 0; !err && i < sizeof(sm_buf) / sizeof(sm_buf[0]); i++) {
 +		if (sm_buf[i].len == 0) {
 +			sm_buf[i].pa = q->pa;
 +			sm_buf[i].len = q->len;
 +			break;
 +		}
 +	}
- 	q->cb = cb;
- 	return sm_route(q, 0, cb);
++	return err;
  }
-@@ -540,7 +582,14 @@ pm_smmu(struct pmem_smmu *q)
+ 
+ static int
+@@ -540,7 +583,14 @@ pm_smmu(struct pmem_smmu *q)
  			return EPERM;
  		}
  	}
@@ -267,7 +270,7 @@ index 4cec488..808d709 100755
  	if (err) {
  		return err;
  	}
-@@ -576,6 +625,17 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
+@@ -576,6 +626,17 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
  	case PMEM_FREE: {
  		uint64_t pa = *(uint64_t *)data;
  		err = ENOENT;
@@ -428,10 +431,10 @@ index 18ef2f0..c5bdb47 100644
  __startup_data static struct mach_vm_range io_range;
  static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
 diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
-index c94c0eb..b895667 100644
+index c94c0eb..51944bc 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -187,13 +187,52 @@ gotit:
+@@ -187,13 +187,53 @@ gotit:
  	return arg_found;
  }
  
@@ -450,9 +453,10 @@ index c94c0eb..b895667 100644
 +	} set[] = {
 +		{ 1, "sweetpmem=1 sweetsmmuwlan=1 sweetwifid=1", "" },
 +		{ 2, "sweethaptic=3", "" },
-+		/* the plug-in move is on disk: without the speaker bit it is undone */
-+		{ 4, "sweetpmem=1 sweetamp=2 sweetvaudio=1", "sweetvaudio=0" },
++		{ 4, "sweetpmem=1 sweetamp=2", "" },
 +		{ 8, "sweetbt=1 sweetbtfast=1 sweetbtibs=1", "" },
++		/* iOS plays vibration, speaker and Bluetooth sound through VirtualAudio. Its move is on disk: undone without them. */
++		{ 2 | 4 | 8, "sweetvaudio=1", "sweetvaudio=0" },
 +	};
 +	uint32_t mask = 0;
 +	if (strncmp(name, "sweet", 5) != 0 || strcmp(name, "sweethw") == 0 ||

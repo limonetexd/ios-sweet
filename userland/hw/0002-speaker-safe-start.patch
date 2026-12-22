@@ -1,0 +1,33 @@
+diff --git a/phone/wifi/wland.c b/phone/wifi/wland.c
+index dfbd732..0b099bf 100644
+--- a/phone/wifi/wland.c
++++ b/phone/wifi/wland.c
+@@ -1331,8 +1331,11 @@ static int boot_adsp(unsigned secs)
+ 	if (!adsp_smmu_done) {
+ 		adsp_smmu_done = 1;
+ 		if (adsp_smmu_setup(&adsp_rpc_pa, &adsp_rpc_dsp)) {
+-			printf("adsp: no SMMU FastRPC stream; audio files cannot be served\n");
++			/* ios-sweet: without its DMA streams the DSP must not start at all */
++			printf("adsp: no SMMU streams; the DSP is not started\n");
+ 			adsp_rpc_pa = 0;
++			adsp_smmu_done = 0;
++			return -1;
+ 		}
+ 	}
+ 	if (adsp_state(&v) == 0 && (v & 2) && !(v & 1) && getenv("WLAND_ADSP_FRESH")) {
+@@ -1355,10 +1358,11 @@ static int boot_adsp(unsigned secs)
+ 			if (aux16(aux, i))
+ 				top_m = i;
+ 	printf("adsp: voting lcx[%u] lmx[%u] (the highest nonzero levels)\n", top_l, top_m);
+-	if (top_l)
+-		vote("lcx.lvl", top_l);
+-	if (top_m)
+-		vote("lmx.lvl", top_m);
++	/* ios-sweet: as the modem's boot does, no firmware without its supplies (a poisoned RPMh refuses every vote) */
++	if (!top_l || !top_m || vote("lcx.lvl", top_l) || vote("lmx.lvl", top_m)) {
++		printf("adsp: supply votes failed; the DSP is not started\n");
++		return -1;
++	}
+ 	if (adsp_smp2p_create())
+ 		return -1;
+ 	if (pas_load(PAS_ADSP, ADSP_FW_DIR, "adsp", ADSP_PA, ADSP_SIZE, "adsp"))

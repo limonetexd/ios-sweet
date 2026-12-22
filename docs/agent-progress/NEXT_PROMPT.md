@@ -18,7 +18,8 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 
 ## In progress (agents; if they are gone, check the files and relaunch)
 - Metal writer in `metal-build-0200`: 0037 (level/slice, 0x80; needed before 0x40 is turned on) and 0042 (shader disk cache, 0x8000).
-- Reviews: metal 0035/0036/0038/0044; second pass over xnu 0188, `userland/hw`, `tools/root-hardware.py`.
+- Reviews done: xnu 0187/0188 twice, metal 0035/0036/0038/0044 (no blocker; the seed doubt on 0036 is settled: `SweetSurface.cpp` bumps it at every
+  write unlock, in a page all clients share).
 
 ## Steps
 1. Apply review fixes. Apply 0035, 0036, 0037, 0038, 0042, 0044 in `metal-build/donor`; `tools/metal-build.sh ios`, `driver`, `test`, `payload`.
@@ -27,10 +28,11 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 3. Flash with `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
-5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1`. The VirtualAudio move is on disk: `sweethw=` without 4 undoes it.
+5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on
+   the live zap). The VirtualAudio move is on disk; `sweethw=0` or `=1` undoes it (2, 4 and 8 need it).
 6. TEST_LOG rows, FEATURE_MATRIX, then metal 0039-0041, 0043.
 
 ## Known gaps
 - Wi-Fi: DC28088 report a modem crash on about 1 boot in 3. Wi-Fi joined a network on this phone on 2026-11-02 with their kernel.
-- Speaker: 6 dB under Xiaomi's level on purpose (its loudness protection runs in Android). Microphone, calls and SIM: off, not ported.
+- Speaker: about 6 dB under Xiaomi's level on purpose (attenuation 9 dB from full scale; their profile is at 2.75) (its loudness protection runs in Android). Microphone, calls and SIM: off, not ported.
 - `gpuprobe` text and `docs` still name the zap region by its DT node name in places.

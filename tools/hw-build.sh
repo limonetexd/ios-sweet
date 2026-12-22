@@ -35,7 +35,8 @@ tree() {	# NAME PATCH...: a fresh clone of the donor with the patches, once per 
 	echo "$name-$sum"
 }
 wifi=$(tree wifi "$H"/dc/userspace/wifi/wland-0239/000[1-8]-*.patch "$REPO"/userland/hw/0001-wland-ios-sweet.patch)
-spk=$(tree speaker "$H"/dc/userspace/wifi/patches/000[1-9]-*.patch "$H"/dc/userspace/wifi/patches/001[0-8]-*.patch)
+spk=$(tree speaker "$H"/dc/userspace/wifi/patches/000[1-9]-*.patch "$H"/dc/userspace/wifi/patches/001[0-8]-*.patch \
+	"$REPO"/userland/hw/0002-speaker-safe-start.patch)
 cp dc/userspace/adsp/{sweet_pcm.c,sweet_pcm.h,sweet_pcm_levels.h,sweet_pcm_fifo.h,sweet_aw2032.c,sweet_aw2032.h,sweet_amp_ctl.h} "$spk/phone/wifi/"
 
 ios() { xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wall -Wextra -Wno-unused-parameter "$@"; }

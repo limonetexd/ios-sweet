@@ -13,7 +13,7 @@ index 5a5dd6b..4a1c6f0 100644
 +		args[0] = 0;
 +	if ((hw = strstr(args, "sweethw=")))	/* ios-sweet, xnu 0188: bit 0 stands for sweetsmmuwlan=1 and others */
 +		mask = strtoul(hw + 8, NULL, 0);
-+	if (!strstr(args, "sweetsmmuwlan=1") && !(mask & 1)) {
++	if (strstr(args, "sweetsmmuwlan=") ? !strstr(args, "sweetsmmuwlan=1") : !(mask & 1)) {
 +		/* ios-sweet: the code below stalls a CPU of this phone for good, so it is never reached */
 +		printf("smmu: the kernel did not set up the WLAN stream (sweethw=1 or sweetsmmuwlan=1); no Wi-Fi\n");
 +		return -1;

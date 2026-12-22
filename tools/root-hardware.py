@@ -17,15 +17,17 @@ import sys
 
 PLIST = 'System/Library/xpc/launchd.plist'
 BLUETOOL = 'usr/sbin/BlueTool'
+DRIVER = 'System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver'
 JOBS = {
     # 45 s: the touch driver casts its supply vote at 45 s, and a failed vote of anybody closes that door
     'wland': (['/var/local/bin/hwrun', '1', '45', '/var/local/wland.log', '/var/local/bin/wland', 'auto'],
               {'WLAND_STDOUT': '1'}),
-    # 6 dB under Xiaomi's own level: its loudness protection runs in Android, not here
+    # The attenuation counts from full scale and Xiaomi's music profile is already at 2.75 dB, so 9 is
+    # about 6 dB under their level: their loudness protection runs in Android, not here.
     # DC28088 brings the audio DSP up 60 s after the modem, never at the same time
     'speaker': (['/var/local/bin/hwrun', '4', '105', '/var/local/adsp-speaker.log', '/var/local/bin/wland-speaker', 'adsp', '0'],
                 {'WLAND_SPEAKER_SERVICE': '1', 'WLAND_PCM_DELAY_MS': '15000',
-                 'WLAND_SPEAKER_ATTEN_DB': '6'}),
+                 'WLAND_SPEAKER_ATTEN_DB': '9'}),
 }
 BT = '/System/Library/LaunchDaemons/com.apple.bluetoothd.plist'
 LOCAL = 'private/var/local/'
@@ -48,17 +50,23 @@ def main():
             sys.exit('missing in the root: ' + p)
 
     if '--undo' in sys.argv[1:]:
-        for p in (PLIST, BLUETOOL):
+        for p in (PLIST, BLUETOOL):     # contents only: the file keeps its owner and mode
             if os.path.exists(path(p + '.pre-hw')):
-                os.replace(path(p + '.pre-hw'), path(p))
-        print('hardware: launchd.plist and BlueTool restored; the files in /var/local stay, nothing starts them')
+                shutil.copyfile(path(p + '.pre-hw'), path(p))
+        if os.path.isdir(path(DRIVER)):  # ours; mediaserverd loads whatever is in that folder
+            shutil.rmtree(path(DRIVER))
+        on, off = (path('Library/Audio/Plug-Ins/' + d + '/VirtualAudio.plugin') for d in ('HAL', 'HAL.disabled'))
+        if os.path.isdir(on) and not os.path.exists(off):       # xnu 0187 moved it in, on disk
+            os.makedirs(os.path.dirname(off), exist_ok=True)
+            os.rename(on, off)
+        print('hardware: launchd.plist, BlueTool and the audio plug-ins as before; the files in /var/local stay, nothing starts them')
         return
 
     put = [(out('wland'), LOCAL + 'bin/wland', 0o755), (out('wland-speaker'), LOCAL + 'bin/wland-speaker', 0o755),
            (out('hwrun'), LOCAL + 'bin/hwrun', 0o755), (out('netsvc'), LOCAL + 'bin/netsvc', 0o755),
            (fw('awinic/aw882xx_pid_2032_acf.bin'), LOCAL + 'fw/awinic/aw882xx_pid_2032_acf.bin', 0o644)]
     put += [(fw('adsp/' + n), LOCAL + 'fw/adsp/' + n, 0o644) for n in sorted(os.listdir(fw('adsp')))]
-    put += [(out('SweetAudio.driver/' + n), 'System/Library/Audio/Plug-Ins/HAL/SweetAudio.driver/' + n, m)
+    put += [(out('SweetAudio.driver/' + n), DRIVER + '/' + n, m)
             for n, m in (('SweetAudio', 0o755), ('Info.plist', 0o644))]
     changed = 0
     if not os.path.exists(path(BLUETOOL + '.pre-hw')):
