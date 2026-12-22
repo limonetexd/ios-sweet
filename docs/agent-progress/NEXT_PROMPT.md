@@ -6,7 +6,7 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 
 ## State (2026-12-22, 16:10)
 - Phone: in fastboot, `userdata` = payload 0199, good. Rollback `root/grow-test.raw`.
-- Kernel: xnu 0185-0188 pushed (`46a24d2`), CI run **51091826115**; goes to `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
+- Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
 - Hardware userland: `tools/hw-build.sh` -> `~/Developer/ios-sweet-work/hw-userland/out`; firmware read from this phone (read-only)
   in `~/Developer/ios-sweet-work/firmware-sweet`, 38 files, hashes equal to the phone's. Never into git.
@@ -23,8 +23,10 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 
 ## Steps
 1. Apply review fixes. Apply 0035, 0036, 0037, 0038, 0042, 0044 in `metal-build/donor`; `tools/metal-build.sh ios`, `driver`, `test`, `payload`.
-2. Image 0200a: `SWEET_HW=~/Developer/ios-sweet-work/hw-userland SWEET_WLAN=1 SWEET_SCALE=2 SWEETFB_HZ=60 tools/sweet-gpu-image.sh KERNEL 0200a "..."`
-   with the 0199d line, `sweetgpu_share=15 sweetx=0xf80ff sweethw=0xf` (602 of 607 characters). Also 0200b with `sweethw=0` for bisecting.
+2. Images are built (kernel 0188, @2x, `sweetgpu_share=15 sweetx=0xf80ff`, 600-602 of 607 characters), in `shim/out/`:
+   `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
+   `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
+   They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
 3. Flash with `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
