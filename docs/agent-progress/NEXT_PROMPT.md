@@ -11,10 +11,10 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 - **Second boot of 0200a** (`logs/xnu-0200a-2.txt`), user: **all icons drawn**, vibration felt, Bluetooth with audio, "On My iPhone" shown.
   Open: (1) Wi-Fi: modem ERR-FATAL at 163 ms after the first `modemst1` read, 1 of 2 boots, never retried (DC28088 see it too, cause unknown to them);
   (2) saving to "On My iPhone" fails: `SaveToFiles` and `LocalStorageFileProvider` run, nothing in the log; the user's exact symptom is not known yet.
-- **Speaker cause (known, DC28088 had it too):** the DSP aborts in its sensors process because `/vendor/etc/sensors` is not in our root. Do not just
-  skip that process: they report the DSP's watchdog then stops it. Cure: copy from this phone's vendor partition, read-only, in recovery,
-  `etc/sensors` (119 files) -> `/var/local/fw/sensors` and `lib/rfsa/adsp` (35 files) -> `/var/local/fw/dsp`; add both to `tools/root-hardware.py`.
-  Check first that our `fastrpc.c` maps `/vendor/lib/rfsa/adsp`. Never into git.
+- **Speaker:** the DSP's missing files are installed and flashed (2026-12-23, `1efa68e`); in the third boot (`logs/xnu-0200a-3.txt`) the DSP stayed up
+  and the stream ran, but the phone was restarted at about 3 min, seconds after it was ready (second 164). No app sound reached it yet.
+  Repeat 0200a, no flash: play only after minute 4, no Bluetooth audio connected; look for `speaker: app PCM active` and `SWEET AMP`.
+- **Wi-Fi in that boot:** no modem crash, 11 networks heard, no join attempt before the restart.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
 - Hardware userland: `tools/hw-build.sh` -> `~/Developer/ios-sweet-work/hw-userland/out`; firmware read from this phone (read-only)
@@ -36,9 +36,7 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
    `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
    `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
    They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
-3. **Start here:** the speaker files (State above): phone in recovery, pull, new payload,
-   `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
-   Booting 0200b or 0200z needs no flash.
+3. **Start here:** boot 0200a again for the speaker (State above), then the modem retry, then saving in Files.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
 5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on

@@ -43,10 +43,10 @@ Fidelity is the real device unless stated. Commit = the kernel/image the observa
 | Blur-dismiss stability (App Library / Control Center) | not-working | intermittent freeze NOTES:535,802; roadmap B11 still TODO | 0101–0108 |
 | Long soak | not-tested | roadmap B12 TODO; longest run recorded 420–632 s | n/a |
 | Wallpaper / PosterBoard | not-working | NOTES:111-113,997; 0157 AMFI fix and gpu3 root not yet observed to fix it | 0159 |
-| Wi-Fi WCN3990 | partially-working | 0200a, real device, first boot: WPA2 join, DHCP, traffic, no modem crash. Second boot: modem ERR-FATAL at 163 ms, no Wi-Fi. 1 of 2 boots | xnu 0187-0188 |
+| Wi-Fi WCN3990 | partially-working | 0200a, real device, first boot: WPA2 join, DHCP, traffic, no modem crash. Second boot: modem ERR-FATAL at 163 ms, no Wi-Fi. Third boot: radio up, networks heard, not joined before a restart at 3 min. Modem crash in 1 of 3 boots | xnu 0187-0188 |
 | Vibration (AW8624) | partially-working | 0200a, two boots; felt by the user in the second. No soak | xnu 0187-0188 |
 | Bluetooth (WCN3990) | partially-working | 0200a second boot: a device connected with audio (user). One session, no soak | xnu 0187-0188 |
-| Speaker (ADSP + AW882xx) | not-working | 0200a: DSP ERR-FATAL `SNS_REG_INIT`, sensor files missing in our root | xnu 0187-0188 |
+| Speaker (ADSP + AW882xx) | experimental | 0200a third boot: DSP up with this phone's sensor files, stream running, no sound heard yet; restarted seconds after it became ready | xnu 0187-0188, `1efa68e` |
 | Battery / fuel gauge | experimental | SDAM 58 % / 4031 mV on a different image (`notes/agents/INDEX.md:32-36`); roadmap C4 TODO | n/a |
 | TSENS thermal log | partially-working | NOTES:214 (44–59.8 °C) | 0143 |
 | Microphone, camera, sensors, GPS, cellular, SEP | not-tested | README lists them absent; deferred by `CLAUDE.md` priority order or unbuilt here | n/a |
