@@ -1,0 +1,166 @@
+From: HakiOS
+Subject: [PATCH 0186] xnu 0186: the presenter thread on an A55 of its own; the late wait cut to the tick's period less 8 ms; SWEET FTRACE busy=
+
+What (three findings of the review of 0184; on top of 0185, iokit/Kernel/arm/SweetFramebuffer.cpp only):
+- The presenter thread (0145, 0184) was the one panel thread never bound. With sweetfb_bind, which is ON BY DEFAULT,
+  it now binds itself at its first frame to the A55 above the tick's (cpu 1) and the copy helpers' (cpu 2, 3, ...):
+  cpu 4 with the default sweetfb_threads=3. Never sweetfb_render_cpu (the next one up then), never above cpu 5
+  (sweetfb_threads=5 or more: not bound, as before). So this changes boots without sweetx too, if sweetfb_presenter=1
+  or sweetfb_beam=2 starts the thread. sweetfb_bind=0 = old. It prints nothing, as the tick and the helpers do not.
+- sweetx bit 0x01: the wait L (bits 8-11) is at most the tick's period less 8 ms, never below 1 ms: 8 ms at 60 Hz, 3 at
+  90, 1 at 120 (there the default of 6 is cut as well). The start line says so when it was cut:
+  "SWEET FB: sweetx 0xa03: late wait 8 ms (cut: the tick's period less 8 ms), frame trace on".
+- sweetx bit 0x02: "busy=N" at the end of SWEET FTRACE: ticks with a frame pending that presented nothing because the
+  presenter still had one. A second with only such ticks is printed too.
+- sweetx bit 0x01: for a frame the presenter waited for, SWEET FPS "us average" and "us longest" are the copy again, not
+  the wait and the copy (the wait has wait_avg_us and wait_max_us in SWEET FTRACE).
+
+Test: sweetx=0xa03 at 60 Hz: the line above, busy near 0, SWEET FPS "us average" near "SWEET FB copy" avg.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 56b9d7a..bc0839e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -314,6 +314,7 @@ public:
+ 	int           fRenderCPU;             /* the processor the window server's swapping thread is bound to */
+ 	void         *fBoundRender;           /* the last thread bound there */
+ 	uint32_t      fHelperCPUs;            /* helpers bound so far */
++	int           fPresenterCPU;          /* 0186: the presenter thread binds itself to it; 0: not bound */
+ 	bool          fShownValid;            /* fShown is on the panel (false before any, after a fade) */
+ 	uint8_t       fShown[4 + SWEET_FB_LAYERS * 44];
+ 	uint32_t      fStatRepeats;           /* swaps left uncopied: the panel had them already */
+@@ -332,6 +333,7 @@ public:
+ 	uint32_t      fPresentWaitMs;         /* the frame handed over was not drawn at the tick (fLock) */
+ 	bool          fFtrace;                /* bit 0x02 */
+ 	uint32_t      fFtLate, fFtCaught, fFtReplaced, fFtWaits;  /* this window (fStatLock) */
++	uint32_t      fFtBusy;                /* 0186: ticks with a frame pending and the presenter busy (fStatLock) */
+ 	uint64_t      fFtWaitSum, fFtWaitMax; /* ns (fStatLock) */
+ 	uint64_t      fFtTicks;               /* fVsyncCount at the last SWEET FTRACE (stats thread) */
+ 	/* 0144: the panel's scan, from the display interface's counters (boot-arg sweetfb_beam) */
+@@ -895,6 +897,7 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t sweetx = 0;
+ 	PE_parse_boot_argn("sweetx", &sweetx, sizeof(sweetx));
+ 	fFtrace = (sweetx & 0x02) != 0;
++	bool lateCut = false;                   /* 0186 */
+ 	if (sweetx & 0x01) {
+ 		uint32_t late = (sweetx >> 8) & 0xf;
+ 		bool haveThread = fPresenter;
+@@ -906,12 +909,20 @@ AppleCLCD::start(IOService *provider)
+ 			}
+ 		}
+ 		if (haveThread) {
+-			fLateMs = late != 0 ? late : 6;
++			/*
++			 * 0186: at most the tick's period less 8 ms (8 ms at 60 Hz), never below 1: the copy
++			 * comes after the wait, and a tick presents nothing while the presenter has a frame.
++			 */
++			uint32_t most = fVsyncUS >= 9000 ? (fVsyncUS - 8000) / 1000 : 1;
++			late = late != 0 ? late : 6;
++			lateCut = late > most;
++			fLateMs = lateCut ? most : late;
+ 		}
+ 	}
+ 	if (sweetx & 0x03) {
+ 		IOLog("SWEET FB: sweetx %#x: late wait %u ms%s, frame trace %s\n", sweetx, fLateMs,
+-		    (sweetx & 0x01) && fLateMs == 0 ? " (no presenter thread: off)" : "", fFtrace ? "on" : "off");
++		    (sweetx & 0x01) && fLateMs == 0 ? " (no presenter thread: off)" :
++		    lateCut ? " (cut: the tick's period less 8 ms)" : "", fFtrace ? "on" : "off");
+ 	}
+ 	/*
+ 	 * 0143: boot-arg sweetfb_skip=0 copies every swap; by default a swap of exactly the frame the
+@@ -946,6 +957,20 @@ AppleCLCD::start(IOService *provider)
+ 	if (threads > 8) {
+ 		threads = 8;
+ 	}
++	/*
++	 * 0186: the presenter thread (0145, 0184) to the A55 above the tick's (1) and the helpers' (2, 3,
++	 * ...), never the render processor; none left (sweetfb_threads=5 or more): not bound. The thread
++	 * binds itself at its first frame: it was started above, before sweetfb_bind was read.
++	 */
++	if (fBind != 0) {
++		int cpu = threads > 1 ? (int)threads + 1 : 2;
++		if (cpu == fRenderCPU) {
++			cpu++;
++		}
++		if (cpu <= 5) {
++			fPresenterCPU = cpu;
++		}
++	}
+ 	if (threads > 1 && (fCopyLock = IOLockAlloc()) != NULL) {
+ 		uint32_t started = 0;
+ 		for (uint32_t i = 1; i < threads; i++) {
+@@ -1396,6 +1421,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && !fb->fPresentBusy;
++	bool busy = fb->fFtrace && fb->fDirty && fb->fPresentBusy;      /* 0186: skipped, the presenter has a frame */
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -1405,6 +1431,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
++	if (busy && fb->fStatLock != NULL) {
++		IOLockLock(fb->fStatLock);
++		fb->fFtBusy++;                  /* 0186 (sweetx bit 0x02) */
++		IOLockUnlock(fb->fStatLock);
++	}
+ 	if (rec != NULL) {
+ 		uint64_t began = mach_absolute_time();
+ 		bool drawn = fb->drawn(rec);
+@@ -1517,6 +1548,7 @@ AppleCLCD::presenter(void)
+ {
+ 	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+ 	uint32_t seen = 0;
++	bool bound = false;                     /* 0186 */
+ 
+ 	for (;;) {
+ 		IOLockLock(fLock);
+@@ -1528,6 +1560,10 @@ AppleCLCD::presenter(void)
+ 		uint32_t waitMs = fPresentWaitMs;       /* 0184: 0 = drawn at the tick (0145) */
+ 		fPresentWaitMs = 0;
+ 		IOLockUnlock(fLock);
++		if (!bound && fPresenterCPU != 0) {
++			bound = true;                   /* 0186: as the tick's thread, from the next block on */
++			(void)sweet_fb_bind_self(fPresenterCPU);
++		}
+ 		uint64_t began = mach_absolute_time();
+ 		if (waitMs != 0) {
+ 			/*
+@@ -1557,6 +1593,7 @@ AppleCLCD::presenter(void)
+ 				continue;
+ 			}
+ 			ftraceNote(0, 1, 0, true, waitNs);
++			began = mach_absolute_time();   /* 0186: SWEET FPS "us average" is the copy, not the wait */
+ 		}
+ 		bool copied = present(rec);
+ 		notePresent(true, copied, began);
+@@ -1689,7 +1726,7 @@ AppleCLCD::statsReport(void)
+ 		}
+ 		/* 0184 (sweetx bit 0x02): what the ticks did with the frames this second; nothing while idle */
+ 		if (fFtrace) {
+-			uint32_t ftLate, ftCaught, ftReplaced, ftWaits;
++			uint32_t ftLate, ftCaught, ftReplaced, ftWaits, ftBusy;
+ 			uint64_t ftWaitSum, ftWaitMax;
+ 			uint64_t ticksNow = __atomic_load_n(&fVsyncCount, __ATOMIC_RELAXED);
+ 			uint64_t ticks = ticksNow - fFtTicks;
+@@ -1701,13 +1738,14 @@ AppleCLCD::statsReport(void)
+ 			ftWaits = fFtWaits;
+ 			ftWaitSum = fFtWaitSum;
+ 			ftWaitMax = fFtWaitMax;
+-			fFtLate = fFtCaught = fFtReplaced = fFtWaits = 0;
++			ftBusy = fFtBusy;
++			fFtLate = fFtCaught = fFtReplaced = fFtWaits = fFtBusy = 0;
+ 			fFtWaitSum = fFtWaitMax = 0;
+ 			IOLockUnlock(fStatLock);
+-			if (swaps != 0 || presents != 0 || ftLate != 0 || ftReplaced != 0) {
++			if (swaps != 0 || presents != 0 || ftLate != 0 || ftReplaced != 0 || ftBusy != 0) {
+ 				IOLog("SWEET FTRACE: ticks=%llu presents=%u late=%u caught=%u waits=%u wait_avg_us=%llu "
+-				    "wait_max_us=%llu replaced=%u late_ms=%u\n", ticks, presents, ftLate, ftCaught, ftWaits,
+-				    ftWaits != 0 ? ftWaitSum / ftWaits / 1000 : 0, ftWaitMax / 1000, ftReplaced, fLateMs);
++				    "wait_max_us=%llu replaced=%u late_ms=%u busy=%u\n", ticks, presents, ftLate, ftCaught, ftWaits,
++				    ftWaits != 0 ? ftWaitSum / ftWaits / 1000 : 0, ftWaitMax / 1000, ftReplaced, fLateMs, ftBusy);
+ 			}
+ 		}
+ 		/*

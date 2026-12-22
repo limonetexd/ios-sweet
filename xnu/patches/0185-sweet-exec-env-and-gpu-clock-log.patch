@@ -1,0 +1,119 @@
+From: HakiOS
+Subject: [PATCH 0185] xnu 0185: sweetx bits 0x20000 and 0x40000: an environment variable each at exec; GPU PLL0 rate in the log
+
+What (batch 0200, K1):
+- bsd/kern/kern_exec.c, boot-arg sweetx, next to 0153 and 0178 in exec_extract_strings(), by the program's file name:
+  bit 0x20000: DYLD_INSERT_LIBRARIES=/redwood/lib/fpfix.dylib for "fileproviderd", only if that file is there at the
+  exec (dyld aborts a program told to insert a library it cannot find);
+  bit 0x40000: CA_DISABLE_LUMA_BOOST=1 for "backboardd" (the bbd_wrap stand-in and the real one it execs with its own
+  environment, which so has it twice, with the same value).
+  Both bits clear, or no sweetx: nothing is added, one test of a cached number.
+- bsd/dev/sweet_gpu.c, no bit (whenever "gfx3d cfg" is printed: sweetgpu=1 or more, GPU powered): GPU_CC_PLL0's L
+  (GPUCC + 0x04) and fraction (+ 0x38), the two registers shim/gpuprobe.c reads, and the rate they make. Reads only.
+  It is the PLL's rate: a divider between it and gx_gfx3d is not confirmed, so no figure is given for that.
+
+How to see it:
+  "SWEET ENV: DYLD_INSERT_LIBRARIES=/redwood/lib/fpfix.dylib for /path/fileproviderd"
+  "SWEET ENV: no /redwood/lib/fpfix.dylib (error 2), nothing added for /path/fileproviderd"
+  "SWEET ENV: CA_DISABLE_LUMA_BOOST=1 for /path/backboardd" (one line for each of the two)
+  "SWEET GPU: pll0 L 0x2c frac 0xcaaa = 860000 kHz"
+
+A variable of the same name that the caller passes stays, in front of the one added here.
+Test: sweetx=0x60000; bisect by bit.
+---
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 77cb8a9..2d455d1 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -54,6 +54,8 @@ void sweet_gpu_init(void);
+ #define CP_SQE_BASE	0x830
+ #define GMU_INIT_RESULT	0x1f81c
+ #define GPUCC_GFX3D_CFG	(0x90000u + 0x1020)
++#define GPUCC_PLL0_L	(0x90000u + 0x04)	/* 0185: shim/gpuprobe.c PLL0 + PLL_L_VAL */
++#define GPUCC_PLL0_FRAC	(0x90000u + 0x38)	/* 0185: shim/gpuprobe.c PLL0 + PLL_FRAC */
+ #define GMU_DCVS_PERF	0x1cbfd
+ #define GMU_DCVS_RETURN	0x1cbff
+ 
+@@ -220,6 +222,13 @@ sg_thread(void *arg, wait_result_t result)
+ 	/* the shim asks the GMU for the GPU clock (DCVS); gx_gfx3d RCG cfg, DCVS perf/return */
+ 	printf("SWEET GPU: gfx3d cfg %#x dcvs perf %#x return %#x\n", sg_rd(sg_gpu, GPUCC_GFX3D_CFG),
+ 	    sg_rd(sg_gpu, GREG(GMU_DCVS_PERF)), sg_rd(sg_gpu, GREG(GMU_DCVS_RETURN)));
++	/*
++	 * 0185: gpu_cc_pll0, where the GPU clock comes from (reads only): 19200 kHz * (L + frac / 65536),
++	 * rounded. This is the PLL's own rate: a divider between it and gx_gfx3d is not looked at.
++	 */
++	uint32_t pll_l = sg_rd(sg_gpu, GPUCC_PLL0_L), pll_frac = sg_rd(sg_gpu, GPUCC_PLL0_FRAC);
++	printf("SWEET GPU: pll0 L 0x%x frac 0x%x = %llu kHz\n", pll_l, pll_frac,
++	    (19200ull * (((uint64_t)pll_l << 16) + pll_frac) + 0x8000) >> 16);
+ 	printf("SWEET GPU: gmu init %#x rbbm %#x sqe base %#x rptr %#x wptr %#x\n",
+ 	    sg_rd(sg_gpu, GREG(GMU_INIT_RESULT)), sg_rd(sg_gpu, GREG(RBBM_STATUS)),
+ 	    sg_rd(sg_gpu, GREG(CP_SQE_BASE)), sg_rd(sg_gpu, GREG(CP_RB_RPTR)),
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8007d7f..2b4960a 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5833,6 +5833,64 @@ exec_extract_strings(struct image_params *imgp)
+ 		}
+ 	}
+ 
++	/*
++	 * 0185: two bits of boot-arg sweetx (batch 0200); with both clear, one test of a cached number.
++	 * Bit 0x20000: DYLD_INSERT_LIBRARIES=/redwood/lib/fpfix.dylib for the program whose file name is
++	 * "fileproviderd", only if that file is there: dyld aborts a program told to insert a library it
++	 * cannot find. The lookup may block, which is fine here: no lock is held, and exec looks up and
++	 * reads the program itself with this context in the same state (exec_activate_image()).
++	 * Bit 0x40000: CA_DISABLE_LUMA_BOOST=1 for "backboardd": the bbd_wrap stand-in and the real one
++	 * it execs with its own environment, which so has it twice, with the same value.
++	 */
++	{
++		static int sweet_env_bits = -1;         /* sweetx & 0x60000; -1: not read yet */
++		int bits = sweet_env_bits;
++
++		if (bits != 0) {
++			const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++			const char *base = path + strnlen(path, MAXPATHLEN);
++			const char *setting = NULL;
++
++			if (bits < 0) {
++				uint32_t sweetx = 0;
++
++				(void)PE_parse_boot_argn("sweetx", &sweetx, sizeof(sweetx));
++				bits = (int)(sweetx & 0x60000);
++				sweet_env_bits = bits;
++			}
++			while (base > path && base[-1] != '/') {
++				base--;
++			}
++			if ((bits & 0x20000) != 0 && strcmp(base, "fileproviderd") == 0) {
++				vnode_t lib = NULLVP;
++				int missing = vnode_lookup("/redwood/lib/fpfix.dylib", 0, &lib, imgp->ip_vfs_context);
++
++				if (missing == 0) {
++					vnode_put(lib);
++					setting = "DYLD_INSERT_LIBRARIES=/redwood/lib/fpfix.dylib";
++				} else {
++					printf("SWEET ENV: no /redwood/lib/fpfix.dylib (error %d), nothing added for %s\n",
++					    missing, path);
++				}
++			} else if ((bits & 0x40000) != 0 && strcmp(base, "backboardd") == 0) {
++				setting = "CA_DISABLE_LUMA_BOOST=1";
++			}
++			if (setting != NULL) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				printf("SWEET ENV: %s for %s\n", setting, path);
++			}
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
