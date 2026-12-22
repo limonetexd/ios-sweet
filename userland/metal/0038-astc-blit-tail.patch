@@ -1,0 +1,21 @@
+Subject: metal 0038: a blit's short last row is one row of blocks (ASTC heap overflow)
+
+Found in the review of 0031 (2026-12-22). In -runBlitRows: `full` counts rows of blocks since
+0031, but the branch for a short last row still compared it with h, rows of texels. With sweetx
+bit 0x04 every buffer/texture copy of an ASTC texture more than one texel high entered it, though
+nothing was short: `tail` was then the whole rest of the buffer, copied into a calloc of one row
+(a heap overflow in the app), or the extra zero-row write was refused and failed the command
+buffer. For every other format bh is 1, rows == h, and nothing changes.
+
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -6659,7 +6659,7 @@
+ 				      : mesa.texture_write(texture, level, slice, o, sz, memory + at,
+ 							   bpr, why, size);
+ 		}
+-		if (rc == 0 && full < h) {
++		if (rc == 0 && full < rows) {   /* 0038: rows of blocks, as `full` counts them */
+ 			size_t tail = length - at - (size_t)full * bpr;
+ 			uint8_t *row = calloc(1, bpr);
+ 			unsigned ro[3] = { o[0], o[1] + full * bh, o[2] };

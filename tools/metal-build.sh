@@ -13,6 +13,7 @@
 #   ios/build/.../libredwoodair.dylib      shader runtime for iOS 16 arm64
 #   obj/RedwoodMetal                       Metal plug-in
 #   obj/metaltest, obj/default.metallib    on-device Metal self-test (userland/metaltest)
+#   obj/fpfix.dylib                        fileproviderd HFS+ fix (userland/fpfix), built by the test stage
 #   pay/                                   files to copy into the phone's root, at these paths
 #
 # Needs: Xcode with the iPhoneOS SDK, Homebrew bison and gpatch.
@@ -151,6 +152,11 @@ test() {
 		rm -f obj/default.metallib
 		echo "test: no metallib (Metal Toolchain missing? see $W/obj/metaltest-metal.log); tests 07-11,14 will FAIL/SKIP" >&2
 	fi
+	xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$sdk" -O1 -fobjc-arc -Wall -Wextra \
+		-dynamiclib -install_name $PREFIX/lib/fpfix.dylib -framework Foundation \
+		-o obj/fpfix.dylib "$REPO/userland/fpfix/fpfix.m" 2> obj/fpfix-clang.log
+	codesign -f -s - obj/fpfix.dylib
+	echo "test: $W/obj/fpfix.dylib"
 }
 
 payload() {
@@ -173,6 +179,10 @@ payload() {
 	if [ -f obj/default.metallib ]; then
 		mkdir -p pay$PREFIX/share/metaltest
 		cp obj/default.metallib pay$PREFIX/share/metaltest/default.metallib
+	fi
+	if [ -f obj/fpfix.dylib ]; then
+		cp obj/fpfix.dylib pay$PREFIX/lib/fpfix.dylib
+		codesign -f -s - pay$PREFIX/lib/fpfix.dylib
 	fi
 	# Plain files for the root (preferences...), kept in git: userland/root-overlay/README.md
 	if [ -d "$REPO/userland/root-overlay" ]; then

@@ -92,7 +92,7 @@ Cheap switches worth one A/B each:
   sources above, or ask those authors for an explicit licence before porting more of their code.
 - **Root filesystem.** DC28088 had HFS+ damage on this phone model after forced resets of a running iOS, and then a boot
   that stopped before the home screen. Avoid such resets, and do not boot an unverified root: reflash first.
-- The root now on the phone is unverified (0199m flash started 2026-12-06 19:15, no result recorded).
+- The 0199m flash of 2026-12-06 did not finish. The root was flashed again on 2026-12-22 (payload 0199, 26 of 26 chunks).
 
 ## 7. Options
 

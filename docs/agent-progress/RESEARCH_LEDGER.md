@@ -155,3 +155,12 @@ Summary: `UPSTREAM_SURVEY-2026-12-22.md`.
 | `-[FPDVolume isEligibleForFPFS:]` and `resolveRoleForVolume:` are in our FileProviderDaemon. Two projects report that Files needs APFS or a patch for "On My iPhone" | dsc 20H392 (`ipsw`); `Yofuness/ios-sunfish` `phone/tools/fpfix.m`; `lopro104/hakios_kernel_google_sunfish` `Documentation/boot-args.md:603` | 2026-12-22 | static + claims | high (selectors), medium (cause on our phone) |
 | Our driver returns nil without a log from `newTextureViewWithPixelFormat:` and ignores cull mode, winding, fill mode, depth bias, blend colour and visibility result | donor `redwoodmetal.m:5095, 7530-7532, 7548, 7930, 7946` with our patches 0001-0034 applied | 2026-12-22 | host source | high |
 | `SwapWait` (selector 6) returns at once in our framebuffer | `cxnu-b2/iokit/Kernel/arm/SweetFramebuffer.cpp:3242` | 2026-12-22 | host source | high (code), low (effect on our phone) |
+
+## Third-party code imported for batch 0200 (2026-12-22)
+
+| Claim | Source | Date | Hardware | Confidence |
+| --- | --- | --- | --- | --- |
+| Imported: `userland/fpfix/fpfix.m`, a port with small changes (stderr copy of messages, argument-count check). Licence: MIT, text and copyright line kept in the file | `Yofuness/ios-sunfish` `bf1e900497b62efd17000a32eeb495f4832b7109`, `phone/tools/fpfix.m` | 2026-12-22 | Pixel 4a, iOS 16.7.16, HFS+ root | high (source, commit, licence); not run on sweet |
+| To be imported into `userland/metal/0035` to `0041` (viewport, target level, raster state, texture view). Licence: MIT for `components/metal/tools/mesa/air/air_metal.{c,h}`. `components/metal/src/metal_driver.m` is APSL-2.0: read for behaviour, nothing copied | `lopro104/hakios_kernel_google_sunfish` `263b467fc1810108057a5208bc22f57acd3852ff` | 2026-12-22 | Pixel 4a, iOS 27 | high (source, commit, licence) |
+| The Pixel 4a port also needed Sandbox op 4 to return a container path before "On My iPhone" opened; our xnu 0107 already answers `/private/var/mobile` for every `.appex` run as mobile | `Yofuness/ios-sunfish` `docs/features/apps.md:176`, xnu 0240; ours: `bsd/kern/sweet_amfi.c` | 2026-12-22 | read only | medium |
+

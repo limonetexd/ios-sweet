@@ -15,7 +15,11 @@ sync
 hdiutil detach "$mnt" > /dev/null
 python3 -I "$repo/tools/raw2simg.py" "$raw" "$dir/$tag.simg"
 case "$(fastboot getvar product 2>&1 | head -1)" in *sweet*) ;; *) echo "not sweet" >&2; exit 2;; esac
-fastboot -S 512M flash userdata "$dir/$tag.simg" 2>&1 | tail -1
+# Keep fastboot's own output: on 2026-12-06 the session ended mid-flash and nothing told us so.
+flog=$repo/logs/flash-$tag.txt
+fastboot -S 512M flash userdata "$dir/$tag.simg" > "$flog" 2>&1 \
+  || { tail -3 "$flog" >&2; echo "flash FAILED, userdata is not usable: $flog" >&2; exit 4; }
+tail -1 "$flog"
 rm -f "$dir/$tag.simg"
 # The recovery hop resets the bootloader's USB after the long flash. 0189: the reboot itself
 # hung and left fastboot answering "could not clear input pipe", so every step is bounded.
