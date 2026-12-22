@@ -12,6 +12,11 @@ mkdir -p "$mnt"
 hdiutil attach -noverify -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$mnt" "$raw" > /dev/null
 rsync -rl --chmod=Du=rwx,Dgo=rx,Fu=rwx,Fgo=rx "$pay/" "$mnt/"
 python3 -I "$repo/tools/root-wallpaper-2x.py" "$mnt"   # Collections wallpapers at 750x1624 @2x
+hw=${HW_WORK:-$HOME/Developer/ios-sweet-work/hw-userland}   # Wi-Fi, speaker, Bluetooth (tools/hw-build.sh); idle without sweethw=
+if [ -f "$hw/out/SHA256SUMS" ]; then
+  (cd "$hw/out" && shasum -a 256 -c --quiet SHA256SUMS)
+  python3 -I "$repo/tools/root-hardware.py" "$mnt" "$hw"
+fi
 sync
 hdiutil detach "$mnt" > /dev/null
 python3 -I "$repo/tools/raw2simg.py" "$raw" "$dir/$tag.simg"
