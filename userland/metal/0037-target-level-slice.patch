@@ -1,0 +1,1031 @@
+
+Subject: metal 0037: an attachment's level and slice under sweetx bit 0x80
+
+The driver never read `level` or `slice` of an attachment and drew into level 0. The viewports 0035
+is about, 232x80, 116x40 and 58x20 of 464x160, are exactly levels 1, 2 and 3 of that texture, and
+HakiOS records the same window server drawing its variable blur into levels. With the bit they go to
+the library (rwa_draw.color_target and depth_target, appended; rwa_render_clear_at) and the pass, its
+default viewport, and what the viewport and scissor are cut to have the LEVEL's size. One slice of a
+2D array, cube or cube array may be a target. Attachments of different sizes are a pass over the
+smallest (rule from HakiOS sunfish-kernel 263b467f, air_metal.c, MIT). DontCare no longer invalidates a texture
+that has other levels or slices. No resolve exists in this driver, so there is none to change.
+With 0x40 and not 0x80, a pass into level n is drawn into the corner of level 0, at level n's size.
+With 0x80 and not 0x40, level n is right, but any viewport smaller than it covers the whole level.
+Host test: air_metal_test --draw-target. Off: level 0 as before, plus a rate-limited line naming an
+ignored level or slice.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index 7659753..c7427da 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -7539,11 +7539,15 @@ rwa_render_destroy(struct rwa_render *render)
+  * mismatch would silently become whatever the first attachment happened to be.
+  */
+ static bool
+-attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
+-                      char *why, size_t why_size)
++attachment_shape_fits(const struct rwa_texture *t, unsigned samples, bool sliced,
++                      const char *what, char *why, size_t why_size)
+ {
+    unsigned want_type = samples > 1 ? RWA_TYPE_2D_MULTISAMPLE : RWA_TYPE_2D;
+-   if (t->shape.type != want_type) {
++   /* 0037: a caller that names slices may render into one of an array or a cube */
++   bool layered = sliced && samples == 1 &&
++                  (t->shape.type == RWA_TYPE_2D_ARRAY || t->shape.type == RWA_TYPE_CUBE ||
++                   t->shape.type == RWA_TYPE_CUBE_ARRAY);
++   if (t->shape.type != want_type && !layered) {
+       say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
+           what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
+           texture_type_name(want_type));
+@@ -7558,6 +7562,41 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char
+    return true;
+ }
+ 
++/*
++ * 0037: the size of the part of an attachment a pass renders into, which is its level's, and
++ * whether the texture has that level and slice at all. No target is level 0, as ever.
++ */
++static bool
++attachment_size(const struct rwa_texture *t, const struct rwa_target *at, const char *what,
++                unsigned *w, unsigned *h, char *why, size_t why_size)
++{
++   *w = t->shape.width;
++   *h = t->shape.height ? t->shape.height : 1;
++   if (!at)
++      return true;
++   if (at->level > t->res->last_level || at->slice >= t->layers) {
++      say(why, why_size, "%s is level %u, slice %u of a texture of %u level%s and %u slice%s",
++          what, at->level, at->slice, t->res->last_level + 1,
++          t->res->last_level ? "s" : "", t->layers, t->layers == 1 ? "" : "s");
++      return false;
++   }
++   *w = u_minify(*w, at->level);
++   *h = u_minify(*h, at->level);
++   return true;
++}
++
++/* 0037: what create_surface is asked for; without a target the template it always was */
++static struct pipe_surface
++attachment_surface(const struct rwa_texture *t, const struct rwa_target *at)
++{
++   struct pipe_surface templ = { .format = t->res->format };
++   if (at) {
++      templ.u.tex.level = at->level;
++      templ.u.tex.first_layer = templ.u.tex.last_layer = at->slice;
++   }
++   return templ;
++}
++
+ /*
+  * The framebuffer of one pass, from the caller's own textures, and its release. A draw
+  * and a clear-only pass bind it the same way, so there is one copy of how. create_surface
+@@ -7567,8 +7606,9 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char
+  */
+ static int
+ bind_pass_framebuffer(struct rwa_device *device, struct rwa_texture *const *color,
+-                      unsigned color_count, struct rwa_texture *depth, unsigned w, unsigned h,
+-                      unsigned samples, struct pipe_surface **surf,
++                      const struct rwa_target *color_target, unsigned color_count,
++                      struct rwa_texture *depth, const struct rwa_target *depth_target,
++                      unsigned w, unsigned h, unsigned samples, struct pipe_surface **surf,
+                       struct pipe_surface **zsurf, char *why, size_t why_size)
+ {
+    struct pipe_context *pipe = device->pipe;
+@@ -7590,8 +7630,9 @@ bind_pass_framebuffer(struct rwa_device *device, struct rwa_texture *const *colo
+       surf[i] = NULL;
+       if (!color[i])
+          continue;
+-      surf[i] = pipe->create_surface(pipe, color[i]->res,
+-         &(struct pipe_surface){ .format = color[i]->res->format });
++      struct pipe_surface templ =
++         attachment_surface(color[i], color_target ? &color_target[i] : NULL);
++      surf[i] = pipe->create_surface(pipe, color[i]->res, &templ);
+       if (!surf[i]) {
+          say(why, why_size, "%s would not make a render surface of colour attachment %u",
+              rwa_device_name(device), i);
+@@ -7603,8 +7644,8 @@ bind_pass_framebuffer(struct rwa_device *device, struct rwa_texture *const *colo
+       fb.cbufs[i] = surf[i];
+    }
+    if (depth) {
+-      *zsurf = pipe->create_surface(pipe, depth->res,
+-         &(struct pipe_surface){ .format = depth->res->format });
++      struct pipe_surface templ = attachment_surface(depth, depth_target);
++      *zsurf = pipe->create_surface(pipe, depth->res, &templ);
+       if (!*zsurf) {
+          say(why, why_size, "%s would not make a render surface of the depth attachment",
+              rwa_device_name(device));
+@@ -7715,6 +7756,20 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
+                  struct rwa_texture *depth, const float *clear_depth,
+                  const unsigned *clear_stencil, char *why, size_t why_size)
+ {
++   return rwa_render_clear_at(device, color, NULL, color_count, clear_colors,
++                              clear_color_mask, depth, NULL, clear_depth, clear_stencil, why,
++                              why_size);
++}
++
++int
++rwa_render_clear_at(struct rwa_device *device, struct rwa_texture *const *color,
++                    const struct rwa_target *color_target, unsigned color_count,
++                    const float *clear_colors, unsigned clear_color_mask,
++                    struct rwa_texture *depth, const struct rwa_target *depth_target,
++                    const float *clear_depth, const unsigned *clear_stencil, char *why,
++                    size_t why_size)
++{
++   const bool targets = color_target || depth_target;   /* 0037 */
+    if (!device) {
+       say(why, why_size, "a clear with no device");
+       return -1;
+@@ -7772,15 +7827,20 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
+          return -1;
+       }
+       unsigned ts = t->res->nr_samples > 1 ? t->res->nr_samples : 1;
+-      if (!attachment_shape_fits(t, ts, what, why, why_size))
++      const struct rwa_target *at = is_depth ? depth_target
++                                             : color_target ? &color_target[i] : NULL;
++      unsigned tw, th;
++      if (!attachment_shape_fits(t, ts, targets, what, why, why_size) ||
++          !attachment_size(t, at, what, &tw, &th, why, why_size))
+          return -1;
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
+       if (!sized) {
+          w = tw;
+          h = th;
+          samples = ts;
+          sized = true;
++      } else if (targets && ts == samples) {
++         w = MIN2(w, tw);   /* 0037: the smallest, as rwa_render_draw's pass is */
++         h = MIN2(h, th);
+       } else if (tw != w || th != h || ts != samples) {
+          say(why, why_size, "%s is %ux%u with %u sample%s and the pass's first attachment "
+                             "is %ux%u with %u", what, tw, th, ts, ts == 1 ? "" : "s", w, h,
+@@ -7796,8 +7856,8 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
+    struct pipe_context *pipe = device->pipe;
+    struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
+    struct pipe_surface *zsurf = NULL;
+-   if (bind_pass_framebuffer(device, color, color_count, depth, w, h, samples, surf, &zsurf,
+-                             why, why_size) != 0)
++   if (bind_pass_framebuffer(device, color, color_target, color_count, depth, depth_target, w,
++                             h, samples, surf, &zsurf, why, why_size) != 0)
+       return -1;
+    clear_pass(pipe, surf, color_count, clear_colors, clear_color_mask, depth, clear_depth,
+               clear_stencil, w, h);
+@@ -7843,10 +7903,15 @@ discard_pass_contents(struct rwa_device *device, const struct rwa_draw *draw)
+ {
+    if (device->software)
+       return;
++   /* 0037: `valid` is one flag for the whole resource, and with levels and slices the pass
++    * declares only one of them undefined: a texture that has others keeps its contents */
++   const bool targets = draw->color_target || draw->depth_target;
+    for (unsigned i = 0; i < draw->color_count && i < 32; i++)
+-      if ((draw->discard_color_mask & (1u << i)) && draw->color[i] && draw->color[i]->res)
++      if ((draw->discard_color_mask & (1u << i)) && draw->color[i] && draw->color[i]->res &&
++          !(targets && (draw->color[i]->res->last_level || draw->color[i]->layers > 1)))
+          discard_one(draw->color[i]->res);
+-   if (draw->discard_depth && draw->depth && draw->depth->res)
++   if (draw->discard_depth && draw->depth && draw->depth->res &&
++       !(targets && (draw->depth->res->last_level || draw->depth->layers > 1)))
+       discard_one(draw->depth->res);
+ }
+ 
+@@ -8065,6 +8130,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     * pipeline was compiled for, and all the same size -- one render pass has one size.
+     */
+    unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
++   /* 0037: with targets the size is a level's, and different sizes are the smallest */
++   const bool targets = draw->color_target || draw->depth_target;
+    unsigned w = 0, h = 0;
+    for (unsigned i = 0; i < draw->color_count; i++) {
+       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
+@@ -8074,7 +8141,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+          return -1;
+       }
+       snprintf(what, sizeof(what), "colour attachment %u", i);
+-      if (!attachment_shape_fits(t, samples, what, why, why_size))
++      if (!attachment_shape_fits(t, samples, targets, what, why, why_size))
+          return -1;
+       if (!(t->res->bind & PIPE_BIND_RENDER_TARGET)) {
+          say(why, why_size, "colour attachment %u (%s) was made without "
+@@ -8087,11 +8154,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+              render->shape.color_format[i]);
+          return -1;
+       }
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
++      unsigned tw, th;
++      if (!attachment_size(t, draw->color_target ? &draw->color_target[i] : NULL, what, &tw,
++                           &th, why, why_size))
++         return -1;
+       if (i == 0) {
+          w = tw;
+          h = th;
++      } else if (targets) {
++         w = MIN2(w, tw);
++         h = MIN2(h, th);
+       } else if (tw != w || th != h) {
+          say(why, why_size, "colour attachment %u is %ux%u and attachment 0 is %ux%u", i,
+              tw, th, w, h);
+@@ -8106,7 +8178,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+     */
+    if (draw->depth) {
+       struct rwa_texture *t = draw->depth;
+-      if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
++      if (!attachment_shape_fits(t, samples, targets, "the depth attachment", why, why_size))
+          return -1;
+       if (!format_is_depth_stencil(t->res->format)) {
+          say(why, why_size, "the depth attachment is %s, which is a colour format",
+@@ -8124,11 +8196,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+                             "could be drawn into", t->format_name);
+          return -1;
+       }
+-      unsigned tw = t->shape.width;
+-      unsigned th = t->shape.height ? t->shape.height : 1;
++      unsigned tw, th;
++      if (!attachment_size(t, draw->depth_target, "the depth attachment", &tw, &th, why,
++                           why_size))
++         return -1;
+       if (draw->color_count == 0) {
+          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
+          h = th;
++      } else if (targets) {
++         w = MIN2(w, tw);
++         h = MIN2(h, th);
+       } else if (tw != w || th != h) {
+          say(why, why_size, "the depth attachment is %ux%u and colour attachment 0 is %ux%u",
+              tw, th, w, h);
+@@ -8191,8 +8268,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+    /* The framebuffer, from the caller's own textures (bind_pass_framebuffer). */
+    struct pipe_surface *surf[PIPE_MAX_COLOR_BUFS] = { 0 };
+    struct pipe_surface *zsurf = NULL;
+-   if (bind_pass_framebuffer(device, draw->color, draw->color_count, draw->depth, w, h,
+-                             samples, surf, &zsurf, why, why_size) != 0)
++   if (bind_pass_framebuffer(device, draw->color, draw->color_target, draw->color_count,
++                             draw->depth, draw->depth_target, w, h, samples, surf, &zsurf, why,
++                             why_size) != 0)
+       return -1;
+    /* 0020: before the pass's first draw, its DontCare attachments */
+    if (draw->discard_color_mask || draw->discard_depth)
+diff --git a/tools/mesa/air/air_metal.h b/tools/mesa/air/air_metal.h
+index 987cb8c..3456c94 100644
+--- a/tools/mesa/air/air_metal.h
++++ b/tools/mesa/air/air_metal.h
+@@ -1333,6 +1333,14 @@ struct rwa_vertex_stream {
+ 	size_t offset;               /* bytes, Metal's own `offset:` argument */
+ };
+ 
++/*
++ * 0037: which part of an attachment's texture a pass renders into: the attachment descriptor's
++ * `level` and `slice`, a slice being an array element, a cube's face, or face + 6 * cube.
++ */
++struct rwa_target {
++	unsigned level, slice;
++};
++
+ struct rwa_draw {
+ 	struct rwa_texture *const *color;
+ 	unsigned color_count;
+@@ -1477,6 +1485,25 @@ struct rwa_draw {
+ 	 * are not limited by it, as in Metal. APPENDED, like everything since the indexed forms.
+ 	 */
+ 	const double *viewport;
++
++	/*
++	 * 0037: THE LEVEL AND SLICE OF EACH ATTACHMENT, `color_target` one per colour attachment.
++	 * Both NULL is level 0 of 2D textures all of one size, which is what every draw before
++	 * these fields did, in the same words when it is refused. Either one given:
++	 *
++	 *   - the pass is as large as the LEVEL, and with it the viewport nobody set, and what the
++	 *     viewport and the scissor are cut to;
++	 *   - a 2D array, a cube and a cube array may be rendered into, one slice at a time;
++	 *   - attachments of different sizes are a pass over the smallest width and height, as
++	 *     Metal's render area is: QuartzCore's variable blur draws level n of its pyramid with
++	 *     a full-size second attachment beside it (HakiOS sunfish-kernel 263b467f, air_metal.c,
++	 *     MIT, whose rule this is). What a larger attachment has outside it is not defined
++	 *     after a clear.
++	 *
++	 * A level or a slice the texture does not have is refused with a sentence. APPENDED.
++	 */
++	const struct rwa_target *color_target;
++	const struct rwa_target *depth_target;
+ };
+ 
+ int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
+@@ -1502,6 +1529,14 @@ int rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color
+ 		     unsigned clear_color_mask, struct rwa_texture *depth,
+ 		     const float *clear_depth, const unsigned *clear_stencil,
+ 		     char *why, size_t why_size);
++/* 0037: the same into the levels and slices named, by rwa_draw's rules for them; both NULL is
++ * rwa_render_clear itself. New in 0037: absent in older libraries. */
++int rwa_render_clear_at(struct rwa_device *device, struct rwa_texture *const *color,
++			const struct rwa_target *color_target, unsigned color_count,
++			const float *clear_colors, unsigned clear_color_mask,
++			struct rwa_texture *depth, const struct rwa_target *depth_target,
++			const float *clear_depth, const unsigned *clear_stencil,
++			char *why, size_t why_size);
+ 
+ /*
+  * 0021: what MTLBlitCommandEncoder asks of the GPU. Each is queued on the device's context
+diff --git a/tools/mesa/air/air_metal_test.c b/tools/mesa/air/air_metal_test.c
+index b66deb4..014541d 100644
+--- a/tools/mesa/air/air_metal_test.c
++++ b/tools/mesa/air/air_metal_test.c
+@@ -6655,6 +6655,454 @@ run_scissor(const char *path, const char *func)
+    return failed ? 1 : 0;
+ }
+ 
++/*
++ * 0037: rwa_draw.color_target and depth_target, and rwa_render_clear_at.
++ *
++ * The attachment is 64x48 with three levels (64x48, 32x24, 16x12), alone or as an array of three
++ * or a cube. Before each case every texel of every level and slice is given a value that
++ * names its level and slice, and after it all of them are read back: the part aimed at must hold
++ * the draw, where the viewport and the scissor let it, and the pass's clear elsewhere, and
++ * every other part what it was given. The quad is run_viewport's vp_v and vp_f, so a texel holds
++ * [[position]] and where in the viewport it is: a pass still as large as level 0 has the right
++ * [[position]] and the wrong second pair.
++ *
++ * Then: colour attachments of two sizes (a level beside a full-size texture); a depth level; a pyramid, each level drawn while the level
++ * above it is sampled from the same texture, which is what a blur does; and the refusals.
++ *
++ *    fragment float4 tg_f(V in [[stage_in]], texture2d<float> t [[texture(0)]],
++ *                         constant uint4 &lod [[buffer(0)]])
++ *    { return t.read(uint2(in.p.xy) * 2, lod.x) + float4(1, 0, 0, 0); }
++ *    struct Two { float4 a [[color(0)]], b [[color(1)]]; };
++ *    fragment Two tg_two(V in [[stage_in]])
++ *    { return { float4(in.p.xy, in.c), float4(in.p.xy, in.c) }; }
++ *
++ *   air_metal_test --draw-target FILE.metallib   (with vp_v, vp_f, tg_f and tg_two in it)
++ */
++#define TG_LEVELS 3
++enum { TG_2D = MTL_TEXTURE_TYPE_2D, TG_ARRAY = 3, TG_CUBE = 5 };
++
++struct tg_case {
++   const char *name;
++   struct rwa_target at;
++   const double *view;
++   const unsigned *scissor;
++   bool clear_only;   /* rwa_render_clear_at and no draw */
++   bool load;         /* the pass keeps what the level holds */
++};
++
++/* what level `l`, slice `s` was given before the case */
++static void
++tg_stale(unsigned l, unsigned s, float out[4])
++{
++   out[0] = -100.0f - l;
++   out[1] = -200.0f - s;
++   out[2] = out[3] = 7;
++}
++
++static bool
++tg_fill(struct rwa_texture *t, unsigned width, unsigned height, unsigned levels, unsigned slices,
++        char *why, size_t why_size)
++{
++   static float px[SC_W * SC_W * 4];
++   for (unsigned l = 0; l < levels; l++)
++      for (unsigned s = 0; s < slices; s++) {
++         const unsigned size[3] = { width >> l, height >> l, 1 }, origin[3] = { 0, 0, 0 };
++         for (unsigned i = 0; i < size[0] * size[1]; i++)
++            tg_stale(l, s, &px[4 * i]);
++         if (rwa_texture_write(t, l, s, origin, size, px, 0, why, why_size) != 0)
++            return false;
++      }
++   return true;
++}
++
++static bool
++tg_case_run(struct rwa_device *device, struct rwa_render *render, struct rwa_texture *t,
++            unsigned width, unsigned height, unsigned slices, struct rwa_buffer *kbuf,
++            const struct tg_case *tc, const char *kind)
++{
++   char why[WHY] = "";
++   const float clear[4] = { -9, -9, -9, -9 };
++   struct rwa_texture *c[1] = { t };
++   ((float *)rwa_buffer_map(kbuf))[0] = 1;
++   const struct rwa_draw draw = {
++      .color = c, .color_count = 1, .clear_color = tc->load ? NULL : clear,
++      .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++      .primitive = 4, .vertex_start = 0, .vertex_count = 4,
++      .scissor = tc->scissor, .viewport = tc->view, .color_target = &tc->at,
++   };
++   if (!tg_fill(t, width, height, TG_LEVELS, slices, why, sizeof(why)) ||
++       (tc->clear_only ? rwa_render_clear_at(device, c, &tc->at, 1, clear, 1, NULL, NULL, NULL,
++                                             NULL, why, sizeof(why))
++                       : rwa_render_draw(render, &draw, why, sizeof(why))) != 0) {
++      printf("air_metal_test: target: %s, %s: FAIL: %s\n", kind, tc->name, why);
++      return false;
++   }
++   static float px[SC_W * SC_W * 4];
++   unsigned bad = 0, drawn = 0;
++   for (unsigned l = 0; l < TG_LEVELS; l++) {
++      for (unsigned s = 0; s < slices; s++) {
++         const unsigned w = width >> l, h = height >> l;
++         const unsigned size[3] = { w, h, 1 }, origin[3] = { 0, 0, 0 };
++         const bool aimed = l == tc->at.level && s == tc->at.slice;
++         const double whole[4] = { 0, 0, w, h }, *v = tc->view ? tc->view : whole;
++         if (rwa_texture_read(t, l, s, origin, size, px, 0, why, sizeof(why)) != 0) {
++            printf("air_metal_test: target: %s, %s: FAIL: %s\n", kind, tc->name, why);
++            return false;
++         }
++         for (unsigned y = 0; y < h; y++) {
++            for (unsigned x = 0; x < w; x++) {
++               const float *p = &px[4 * (y * w + x)];
++               const double cx = x + 0.5, cy = y + 0.5;
++               bool in = aimed && !tc->clear_only && cx >= v[0] && cx < v[0] + v[2] &&
++                         cy >= v[1] && cy < v[1] + v[3];
++               if (tc->scissor)
++                  in = in && x >= tc->scissor[0] && x - tc->scissor[0] < tc->scissor[2] &&
++                       y >= tc->scissor[1] && y - tc->scissor[1] < tc->scissor[3];
++               float want[4];
++               if (in) {
++                  want[0] = (float)cx;
++                  want[1] = (float)cy;
++                  want[2] = (float)((cx - v[0]) / (v[2] / 2) - 1);
++                  want[3] = (float)(1 - (cy - v[1]) / (v[3] / 2));
++               } else if (aimed && !tc->load) {
++                  memcpy(want, clear, sizeof(want));
++               } else {
++                  tg_stale(l, s, want);
++               }
++               bool ok = true;
++               for (unsigned k = 0; k < 4; k++)
++                  ok = ok && p[k] > want[k] - 1e-3f && p[k] < want[k] + 1e-3f;
++               drawn += in;
++               if (!ok && bad++ < 4)
++                  printf("air_metal_test: target: %s, %s: level %u slice %u (%u,%u) is %g %g "
++                         "%g %g, wanted %g %g %g %g\n", kind, tc->name, l, s, x, y, p[0], p[1],
++                         p[2], p[3], want[0], want[1], want[2], want[3]);
++            }
++         }
++      }
++   }
++   printf("air_metal_test: target: %-8s %-42s %4u texels %s\n", kind, tc->name, drawn,
++          bad ? "FAIL" : "PASS");
++   return bad == 0;
++}
++
++static struct rwa_texture *
++tg_texture(struct rwa_device *device, unsigned format, unsigned type, unsigned width,
++           unsigned height, unsigned levels, char *why, size_t why_size)
++{
++   const struct rwa_texture_shape ts = {
++      .pixel_format = format, .type = type, .width = width, .height = height, .depth = 1,
++      .array_length = type == TG_ARRAY ? 3 : 1, .mip_levels = levels, .sample_count = 1,
++      .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_RENDER_TARGET,
++   };
++   return rwa_texture_create(device, &ts, why, why_size);
++}
++
++/* a refusal is a sentence and leaves the pass undone */
++static bool
++tg_refused(const char *name, int rc, const char *why)
++{
++   bool ok = rc != 0 && why[0];
++   printf("air_metal_test: target: %-51s %s (%s)\n", name, ok ? "PASS" : "FAIL", why);
++   return ok;
++}
++
++static int
++run_target(const char *path)
++{
++   setenv("RWA_SOFTWARE", "1", 0);
++   char why[WHY] = "";
++   struct rwa_device *device = rwa_device_open(why, sizeof(why));
++   if (!device) {
++      printf("air_metal_test: rwa_device_open: %s\n", why);
++      return 1;
++   }
++   struct metallib lib = { 0 };
++   char vname[256], fname[256], gname[256], tname[256];
++   const uint8_t *vcode = NULL, *fcode = NULL, *gcode = NULL, *tcode = NULL;
++   size_t vsize = 0, fsize = 0, gsize = 0, tsize = 0;
++   if (!load_metallib(path, &lib) ||
++       !find_function(&lib, "vp_v", vname, sizeof(vname), &vcode, &vsize) ||
++       !find_function(&lib, "vp_f", fname, sizeof(fname), &fcode, &fsize) ||
++       !find_function(&lib, "tg_f", gname, sizeof(gname), &gcode, &gsize) ||
++       !find_function(&lib, "tg_two", tname, sizeof(tname), &tcode, &tsize))
++      return 1;
++   const struct rwa_render_shape one = { .color_count = 1, .sample_count = 1,
++                                         .color_format = { MTL_RGBA32_FLOAT } };
++   const struct rwa_render_shape zed = { .color_count = 1, .sample_count = 1,
++                                         .color_format = { MTL_RGBA32_FLOAT },
++                                         .depth_format = MTL_DEPTH32_FLOAT };
++   struct rwa_render_info info = { 0 };
++   struct rwa_render *render = rwa_render_create(device, vcode, vsize, "vp_v", fcode, fsize,
++                                                 "vp_f", &one, &info, why, sizeof(why));
++   struct rwa_render *down = render ? rwa_render_create(device, vcode, vsize, "vp_v", gcode,
++                                                        gsize, "tg_f", &one, &info, why,
++                                                        sizeof(why)) : NULL;
++   struct rwa_render *deep = down ? rwa_render_create(device, vcode, vsize, "vp_v", fcode,
++                                                      fsize, "vp_f", &zed, &info, why,
++                                                      sizeof(why)) : NULL;
++   const struct rwa_render_shape two = { .color_count = 2, .sample_count = 1,
++                                         .color_format = { MTL_RGBA32_FLOAT,
++                                                           MTL_RGBA32_FLOAT } };
++   struct rwa_render *pair = deep ? rwa_render_create(device, vcode, vsize, "vp_v", tcode,
++                                                      tsize, "tg_two", &two, &info, why,
++                                                      sizeof(why)) : NULL;
++   struct rwa_buffer *kbuf = pair ? rwa_buffer_create(device, 16, why, sizeof(why)) : NULL;
++   struct rwa_buffer *lod = kbuf ? rwa_buffer_create(device, 16, why, sizeof(why)) : NULL;
++   if (!lod) {
++      printf("air_metal_test: target: %s\n", why);
++      return 1;
++   }
++
++   unsigned failed = 0;
++   static const double half[4] = { 0, 0, 32, 24 }, part[4] = { 4, 6, 8, 10 },
++      over[4] = { 16, 12, 64, 48 };
++   static const unsigned sc[4] = { 20, 10, 1000, 0xffffffffu }, off[4] = { 40, 0, 10, 10 };
++   static const struct tg_case cases[] = {
++      { "level 0", { 0, 0 }, NULL, NULL, false, false },
++      { "level 1", { 1, 0 }, NULL, NULL, false, false },
++      { "level 2", { 2, 0 }, NULL, NULL, false, false },
++      { "level 1, its size as the viewport", { 1, 0 }, half, NULL, false, false },
++      { "level 1, a viewport inside it", { 1, 0 }, part, NULL, false, false },
++      { "level 1, a viewport past it", { 1, 0 }, over, NULL, false, false },
++      { "level 1, a scissor past it", { 1, 0 }, NULL, sc, false, false },
++      { "level 1, a scissor only level 0 has", { 1, 0 }, NULL, off, false, false },
++      { "level 1, load, a viewport inside it", { 1, 0 }, part, NULL, false, true },
++      { "level 1, a clear and no draw", { 1, 0 }, NULL, NULL, true, false },
++   };
++   const struct { unsigned type, side, slices, slice; const char *name; } kinds[] = {
++      { TG_2D, SC_H, 1, 0, "2D" }, { TG_ARRAY, SC_H, 3, 2, "2D array" },
++      { TG_CUBE, SC_W, 6, 4, "cube" },
++   };
++   for (unsigned k = 0; k < 3; k++) {
++      struct rwa_texture *t = tg_texture(device, MTL_RGBA32_FLOAT, kinds[k].type, SC_W,
++                                         kinds[k].side, TG_LEVELS, why, sizeof(why));
++      if (!t) {
++         printf("air_metal_test: target: %s: FAIL: %s\n", kinds[k].name, why);
++         failed++;
++         continue;
++      }
++      for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
++         struct tg_case tc = cases[i];
++         tc.at.slice = kinds[k].slice;
++         failed += !tg_case_run(device, render, t, SC_W, kinds[k].side, kinds[k].slices, kbuf,
++                                &tc, kinds[k].name);
++      }
++
++      /* the refusals, and what happens without a target */
++      struct rwa_texture *c[1] = { t };
++      struct rwa_target bad = { TG_LEVELS, kinds[k].slice };
++      const float clear[4] = { 0 };
++      struct rwa_draw draw = {
++         .color = c, .color_count = 1, .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++         .primitive = 4, .vertex_count = 4, .color_target = &bad,
++      };
++      why[0] = 0;
++      failed += !tg_refused("a level it does not have",
++                            rwa_render_draw(render, &draw, why, sizeof(why)), why);
++      bad = (struct rwa_target){ 0, kinds[k].slices };
++      why[0] = 0;
++      failed += !tg_refused("a slice it does not have",
++                            rwa_render_draw(render, &draw, why, sizeof(why)), why);
++      why[0] = 0;
++      failed += !tg_refused("a clear of a slice it does not have",
++                            rwa_render_clear_at(device, c, &bad, 1, clear, 1, NULL, NULL, NULL,
++                                                NULL, why, sizeof(why)), why);
++      if (kinds[k].type != TG_2D) {
++         draw.color_target = NULL;
++         why[0] = 0;
++         failed += !tg_refused("an array or a cube with no target, as before",
++                               rwa_render_draw(render, &draw, why, sizeof(why)), why);
++      }
++      rwa_texture_destroy(t);
++   }
++
++   struct rwa_texture *t = tg_texture(device, MTL_RGBA32_FLOAT, TG_2D, SC_W, SC_H, TG_LEVELS, why,
++                                      sizeof(why));
++   struct rwa_texture *z = t ? tg_texture(device, MTL_DEPTH32_FLOAT, TG_2D, SC_W, SC_H,
++                                          TG_LEVELS, why, sizeof(why)) : NULL;
++   struct rwa_texture *flat = z ? tg_texture(device, MTL_RGBA32_FLOAT, TG_2D, SC_W, SC_H, 1, why,
++                                             sizeof(why)) : NULL;
++   if (!flat) {
++      printf("air_metal_test: target: %s\n", why);
++      return 1;
++   }
++   static float px[SC_W * SC_H * 4], base[SC_W * SC_H * 4];
++   const unsigned origin[3] = { 0, 0, 0 };
++   struct rwa_texture *c[1] = { t };
++   ((float *)rwa_buffer_map(kbuf))[0] = 1;
++
++   /* no target, and level 0 slice 0 said out loud: the same bytes */
++   {
++      const unsigned size[3] = { SC_W, SC_H, 1 };
++      const struct rwa_target zero = { 0, 0 };
++      bool ok = true;
++      for (unsigned i = 0; i < 2; i++) {
++         const struct rwa_draw draw = {
++            .color = c, .color_count = 1, .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++            .primitive = 4, .vertex_count = 4, .color_target = i ? &zero : NULL,
++         };
++         ok = ok && tg_fill(t, SC_W, SC_H, TG_LEVELS, 1, why, sizeof(why)) &&
++              rwa_render_draw(render, &draw, why, sizeof(why)) == 0 &&
++              rwa_texture_read(t, 0, 0, origin, size, i ? px : base, 0, why, sizeof(why)) == 0;
++      }
++      ok = ok && memcmp(px, base, sizeof(px)) == 0;
++      printf("air_metal_test: target: %-51s %s\n", "level 0 named and not named: same bytes",
++             ok ? "PASS" : "FAIL");
++      failed += !ok;
++   }
++
++   /* level 1 (32x24) of a pyramid beside the whole of a 64x48 texture, both loaded: a pass of
++    * 32x24, and what the larger one has outside it stays. Without targets it is refused. */
++   {
++      struct rwa_texture *both[2] = { t, flat };
++      const struct rwa_target at[2] = { { 1, 0 }, { 0, 0 } };
++      struct rwa_draw draw = {
++         .color = both, .color_count = 2, .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++         .primitive = 4, .vertex_count = 4, .color_target = at,
++      };
++      bool ok = tg_fill(t, SC_W, SC_H, TG_LEVELS, 1, why, sizeof(why)) &&
++                tg_fill(flat, SC_W, SC_H, 1, 1, why, sizeof(why)) &&
++                rwa_render_draw(pair, &draw, why, sizeof(why)) == 0;
++      unsigned bad = 0;
++      for (unsigned i = 0; ok && i < 2; i++) {
++         const unsigned w = i ? SC_W : SC_W / 2, h = i ? SC_H : SC_H / 2, size[3] = { w, h, 1 };
++         ok = rwa_texture_read(both[i], at[i].level, 0, origin, size, px, 0, why,
++                               sizeof(why)) == 0;
++         for (unsigned y = 0; ok && y < h; y++)
++            for (unsigned x = 0; x < w; x++) {
++               float want[4] = { x + 0.5f, y + 0.5f, (x + 0.5f) / 16 - 1, 1 - (y + 0.5f) / 12 };
++               if (x >= SC_W / 2 || y >= SC_H / 2)
++                  tg_stale(0, 0, want);
++               for (unsigned k = 0; k < 4; k++) {
++                  const float got = px[4 * (y * w + x) + k];
++                  bad += !(got > want[k] - 1e-3f && got < want[k] + 1e-3f);
++               }
++            }
++      }
++      printf("air_metal_test: target: %-51s %s %s\n", "a level beside a full-size colour attachment",
++             ok && !bad ? "PASS" : "FAIL", ok ? "" : why);
++      failed += !ok || bad;
++   }
++
++   /* level 1 (32x24) of one texture and a 64x48 depth attachment: a pass of 32x24. And the
++    * other way round: a depth level is tested and written, and its other levels are not. */
++   {
++      const float one_ = 1.0f, near_[2] = { 0.25f, 1 }, far_[2] = { 0.75f, 1 };
++      const struct rwa_depth_stencil_state less = {
++         .depth_compare_function = 1 /* MTLCompareFunctionLess */, .depth_write_enabled = 1,
++         .front = { .compare_function = 7, .read_mask = ~0u, .write_mask = ~0u },
++         .back = { .compare_function = 7, .read_mask = ~0u, .write_mask = ~0u },
++      };
++      struct rwa_depth_stencil *dss = rwa_depth_stencil_create(device, &less, why, sizeof(why));
++      const struct rwa_target colour = { 1, 0 }, depth[2] = { { 0, 0 }, { 1, 0 } };
++      for (unsigned i = 0; i < 2; i++) {
++         bool ok = dss != NULL;
++         for (unsigned l = 0; ok && l < TG_LEVELS; l++) {
++            const struct rwa_target at = { l, 0 };
++            const float d = 0.5f + l * 0.125f;
++            ok = rwa_render_clear_at(device, NULL, NULL, 0, NULL, 0, z, &at, &d, NULL, why,
++                                     sizeof(why)) == 0;
++         }
++         ok = ok && tg_fill(t, SC_W, SC_H, TG_LEVELS, 1, why, sizeof(why));
++         /* the near quad passes, then the far one fails against it: the near one's texels stay */
++         for (unsigned k = 0; ok && k < 2; k++) {
++            const double left[4] = { 0, 0, 16, 24 };
++            const struct rwa_draw draw = {
++               .color = c, .color_count = 1, .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++               .primitive = 4, .vertex_count = 4, .color_target = &colour, .depth = z,
++               .depth_target = &depth[i], .depth_stencil = dss,
++               .depth_range = k ? far_ : near_, .viewport = k ? NULL : left,
++               .clear_depth = k ? NULL : &one_,
++            };
++            ok = rwa_render_draw(deep, &draw, why, sizeof(why)) == 0;
++         }
++         unsigned bad = 0;
++         const unsigned size[3] = { 32, 24, 1 };
++         ok = ok && rwa_texture_read(t, 1, 0, origin, size, px, 0, why, sizeof(why)) == 0;
++         for (unsigned y = 0; ok && y < 24; y++)
++            for (unsigned x = 0; x < 32; x++) {
++               /* left half: the near quad's own span over 16 texels; right: the far one's */
++               const float want = x < 16 ? (x + 0.5f) / 8 - 1 : (x + 0.5f) / 16 - 1;
++               const float got = px[4 * (y * 32 + x) + 2];
++               bad += !(got > want - 1e-3f && got < want + 1e-3f);
++            }
++         for (unsigned l = 0; ok && l < TG_LEVELS; l++) {
++            const unsigned w = SC_W >> l, h = SC_H >> l, ds[3] = { w, h, 1 };
++            ok = rwa_depth_read(z, l, 0, origin, ds, px, NULL, why, sizeof(why)) == 0;
++            for (unsigned y = 0; ok && y < h; y++)
++               for (unsigned x = 0; x < w; x++) {
++                  float want = 0.5f + l * 0.125f;
++                  if (l == depth[i].level) {
++                     if (x >= 32 || y >= 24)
++                        continue;   /* outside the pass: not defined after its clear */
++                     want = x < 16 ? 0.25f : 0.75f;
++                  }
++                  bad += px[y * w + x] != want;
++               }
++         }
++         printf("air_metal_test: target: %-51s %s %s\n", i ? "a depth level beside a colour level"
++                : "a full-size depth beside a colour level", ok && !bad ? "PASS" : "FAIL",
++                ok ? "" : why);
++         failed += !ok || bad;
++      }
++      if (dss)
++         rwa_depth_stencil_destroy(dss);
++   }
++
++   /* the pyramid: level n from level n - 1 of the same texture, in one deferred commit */
++   {
++      bool ok = rwa_set_deferred_wait(device, 1) == 0;
++      const unsigned size[3] = { SC_W, SC_H, 1 };
++      for (unsigned i = 0; i < SC_W * SC_H; i++) {
++         const float v[4] = { (float)(i % SC_W), (float)(i / SC_W), 3, 4 };
++         memcpy(&px[4 * i], v, sizeof(v));
++      }
++      ok = ok && tg_fill(t, SC_W, SC_H, TG_LEVELS, 1, why, sizeof(why)) &&
++           rwa_texture_write(t, 0, 0, origin, size, px, 0, why, sizeof(why)) == 0;
++      for (unsigned l = 1; ok && l < TG_LEVELS; l++) {
++         const struct rwa_target at = { l, 0 };
++         const struct rwa_draw draw = {
++            .color = c, .color_count = 1, .vertex = { .buffers = &kbuf, .buffer_count = 1 },
++            .fragment = { .buffers = &lod, .buffer_count = 1, .textures = c, .texture_count = 1 },
++            .primitive = 4, .vertex_count = 4, .color_target = &at,
++         };
++         /* its own commit: the buffer that names the level is written by the processor */
++         *(uint32_t *)rwa_buffer_map(lod) = l - 1;
++         ok = rwa_render_draw(down, &draw, why, sizeof(why)) == 0 &&
++              rwa_finish(device, why, sizeof(why)) == 0;
++      }
++      ok = ok && rwa_set_deferred_wait(device, 0) == 0;
++      unsigned bad = 0;
++      for (unsigned l = 0; ok && l < TG_LEVELS; l++) {
++         const unsigned w = SC_W >> l, h = SC_H >> l, ls[3] = { w, h, 1 };
++         ok = rwa_texture_read(t, l, 0, origin, ls, px, 0, why, sizeof(why)) == 0;
++         for (unsigned y = 0; ok && y < h; y++)
++            for (unsigned x = 0; x < w; x++) {
++               const float want[4] = { (float)((x << l) + l), (float)(y << l), 3, 4 };
++               bad += memcmp(&px[4 * (y * w + x)], want, sizeof(want)) != 0;
++            }
++      }
++      printf("air_metal_test: target: %-51s %s %s\n",
++             "a pyramid, each level sampling the one above", ok && !bad ? "PASS" : "FAIL",
++             ok ? "" : why);
++      failed += !ok || bad;
++   }
++
++   rwa_texture_destroy(flat);
++   rwa_texture_destroy(z);
++   rwa_texture_destroy(t);
++   rwa_buffer_destroy(lod);
++   rwa_buffer_destroy(kbuf);
++   rwa_render_destroy(pair);
++   rwa_render_destroy(deep);
++   rwa_render_destroy(down);
++   rwa_render_destroy(render);
++   rwa_device_close(device);
++   printf("air_metal_test: target: %u case%s failed\n", failed, failed == 1 ? "" : "s");
++   return failed ? 1 : 0;
++}
++
+ /*
+  * 0035: rwa_draw.viewport, every texel read back.
+  *
+@@ -7548,6 +7996,13 @@ main(int argc, char **argv)
+       }
+       return run_deferred(argv[2]);
+    }
++   if (argc >= 2 && !strcmp(argv[1], "--draw-target")) {
++      if (argc != 3) {
++         fprintf(stderr, "usage: %s --draw-target FILE.metallib\n", argv[0]);
++         return 2;
++      }
++      return run_target(argv[2]);
++   }
+    if (argc >= 2 && !strcmp(argv[1], "--draw-scissor")) {
+       if (argc < 4) {
+          fprintf(stderr, "usage: %s --draw-scissor FILE.metallib FUNCTION\n", argv[0]);
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index 2904a8c..05c6769 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -177,6 +177,7 @@ extern int rwd_small_formats;
+ #define RWD_SWEETX_ASTC     0x04u   /* 0031: ASTC LDR textures and layouts */
+ #define RWD_SWEETX_BUFTEX   0x08u   /* 0032: a texture over a buffer's own memory */
+ #define RWD_SWEETX_SHAPELOG 0x10u   /* 0033: A8/R8/R32F textures and path pipelines logged */
++#define RWD_SWEETX_TARGET   0x80u   /* 0037: an attachment's level and slice reach the library */
+ #define RWD_SWEETX_EXCLOG   0x20u   /* 0034: an uncaught exception's reason logged */
+ #define RWD_SWEETX_VIEWPORT 0x40u   /* 0035: -setViewport:'s rectangle reaches the library */
+ #define RWD_SWEETX_SURFCOPY 0x10000u /* 0036: a copy of a surface the kernel does not lend */
+diff --git a/userland/src/redwoodmetal.m b/userland/src/redwoodmetal.m
+index 5bbc70f..ace4c5b 100644
+--- a/userland/src/redwoodmetal.m
++++ b/userland/src/redwoodmetal.m
+@@ -274,6 +274,10 @@
+ 	struct rwa_buffer *buffer;
+ 	size_t offset;
+ };
++/* 0037: an attachment's level and slice */
++struct rwa_target {
++	unsigned level, slice;
++};
+ struct rwa_stencil_face {
+ 	unsigned compare_function;
+ 	unsigned stencil_fail_operation;
+@@ -337,6 +341,10 @@
+ 	/* 0035: -setViewport:'s rectangle { x, y, width, height }, NULL for the whole
+ 	 * attachment; APPENDED */
+ 	const double *viewport;
++	/* 0037: one per colour attachment, and the depth attachment's; both NULL is level 0 and
++	 * slice 0; APPENDED */
++	const struct rwa_target *color_target;
++	const struct rwa_target *depth_target;
+ };
+ /* 0013 passlog: diagnostics only; air_metal.h says what each field is */
+ struct rwa_passlog {
+@@ -577,6 +585,11 @@
+ 	int (*render_clear)(struct rwa_device *, struct rwa_texture *const *, unsigned,
+ 			    const float *, unsigned, struct rwa_texture *, const float *,
+ 			    const unsigned *, char *, size_t);
++	/* 0037: the same into a level and a slice; asked for only with sweetx bit 0x80 */
++	int (*render_clear_at)(struct rwa_device *, struct rwa_texture *const *,
++			       const struct rwa_target *, unsigned, const float *, unsigned,
++			       struct rwa_texture *, const struct rwa_target *, const float *,
++			       const unsigned *, char *, size_t);
+ 	struct rwa_depth_stencil *(*depth_stencil_create)(struct rwa_device *,
+ 							  const struct rwa_depth_stencil_state *,
+ 							  char *, size_t);
+@@ -662,6 +675,7 @@
+ 	/* and a pass's load actions on their own, for a pass that clears and draws nothing
+ 	 * or clears its attachments to different colours; asked for only then */
+ 	*(void **)&mesa.render_clear = dlsym(mesa.handle, "rwa_render_clear");
++	*(void **)&mesa.render_clear_at = dlsym(mesa.handle, "rwa_render_clear_at");
+ 	/* Depth likewise: a library that can draw and not test depth is a real state of
+ 	 * this work, and -newDepthStencilStateWithDescriptor: says so when it is asked
+ 	 * rather than the driver refusing to load. */
+@@ -1347,6 +1361,10 @@ @interface RedwoodMetalWork : NSObject {
+ 	unsigned clearColorMask;
+ 	id color[8];
+ 	unsigned colorCount;
++	/* 0037: each attachment's level and slice. hasTargets NO (always so without sweetx bit
++	 * 0x80) is level 0 and slice 0 of all of them. */
++	struct rwa_target colorTarget[8], depthTarget;
++	BOOL hasTargets;
+ 	float clearColor[4];
+ 	BOOL clears;
+ 	/* the depth/stencil attachment of the pass, its two load actions and the state
+@@ -6713,6 +6731,8 @@ - (BOOL)runDraw:(RedwoodMetalWork *)work why:(char *)why size:(size_t)size
+ 		.discard_color_mask = work->discardColorMask,   /* 0020 */
+ 		.discard_depth = work->discardsDepth,
+ 		.viewport = work->hasViewport ? work->viewport : NULL,   /* 0035 */
++		.color_target = work->hasTargets ? work->colorTarget : NULL,   /* 0037 */
++		.depth_target = work->hasTargets ? &work->depthTarget : NULL,
+ 	};
+ 
+ 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
+@@ -6756,14 +6776,29 @@ - (void)runClear:(RedwoodMetalWork *)work why:(char *)why size:(size_t)size
+ 			return;
+ 		}
+ 	}
++	if (work->hasTargets && mesa.render_clear_at == NULL) {
++		RW_ONCE("this compiler library cannot clear a level or a slice, so a pass's load "
++		        "actions are skipped\n");
++		return;
++	}
+ 	int rc;
+ 
+ 	rw_lib_lock();   /* already held by -commit; recursive */
+-	rc = mesa.render_clear([[_queue device] mesaDevice], color, work->colorCount,
+-			       &work->clearColors[0][0], work->clearColorMask,
+-			       [work->depth mesaTexture],
+-			       work->clearsDepth ? &work->clearDepth : NULL,
+-			       work->clearsStencil ? &work->clearStencil : NULL, why, size);
++	if (work->hasTargets) {   /* 0037 */
++		rc = mesa.render_clear_at([[_queue device] mesaDevice], color, work->colorTarget,
++					  work->colorCount, &work->clearColors[0][0],
++					  work->clearColorMask, [work->depth mesaTexture],
++					  &work->depthTarget,
++					  work->clearsDepth ? &work->clearDepth : NULL,
++					  work->clearsStencil ? &work->clearStencil : NULL, why,
++					  size);
++	} else {
++		rc = mesa.render_clear([[_queue device] mesaDevice], color, work->colorCount,
++				       &work->clearColors[0][0], work->clearColorMask,
++				       [work->depth mesaTexture],
++				       work->clearsDepth ? &work->clearDepth : NULL,
++				       work->clearsStencil ? &work->clearStencil : NULL, why, size);
++	}
+ 	rw_lib_unlock();
+ 	if (rc != 0) {
+ 		/* the library's sentence is the reason: said when it differs from the last
+@@ -7443,6 +7478,8 @@ @implementation RedwoodMetalRenderEncoder {
+ 	RedwoodMetalRenderPipeline *_pipeline;
+ 	id _color[8];
+ 	unsigned _colorCount;
++	struct rwa_target _colorTarget[8], _depthTarget;   /* 0037 */
++	BOOL _hasTargets;                                  /* 0037: only with sweetx bit 0x80 */
+ 	/* The pass's load actions STILL TO HAPPEN: set from the descriptor, taken by the first
+ 	 * draw recorded (or by -endEncoding if there is none) and cleared then, so that a
+ 	 * Clear wipes the pass's start and not each draw before it. */
+@@ -7474,6 +7511,37 @@ @implementation RedwoodMetalRenderEncoder {
+ 	BOOL _complained;
+ }
+ 
++/*
++ * metal 0037 (boot-arg sweetx bit 0x80, default off): the level and slice an attachment
++ * descriptor names. They were never read, and nothing said so: a pass into level 2 of a blur
++ * pyramid drew over level 0. With the bit they go to the library with every draw and clear of the
++ * pass, and the pass is as large as the level. Without it the answer is level 0, slice 0, as it
++ * was; either way the first uses are logged, because whether iOS 16's window server has any is the
++ * question (its ignored viewports are exactly the sizes of levels 1, 2 and 3 of 464x160).
++ */
++static struct rwa_target
++rw_attachment_target(MTLRenderPassAttachmentDescriptor *attachment, const char *what)
++{
++	static unsigned long used, ignored;
++	BOOL on = (rwd_sweetx() & RWD_SWEETX_TARGET) != 0;
++	NSUInteger level = [attachment level], slice = [attachment slice];
++	id texture = [attachment texture];
++	unsigned long n;
++
++	if ((level != 0 || slice != 0) && (n = rw_sweetx_rate(on ? &used : &ignored)) != 0) {
++		rw_print("render target: %s is level %lu, slice %lu of a %lux%lu texture of %lu "
++			 "levels%s (time %lu)\n", what, (unsigned long)level, (unsigned long)slice,
++			 (unsigned long)[texture width], (unsigned long)[texture height],
++			 (unsigned long)[texture mipmapLevelCount],
++			 on ? "" : "; IGNORED, level 0 is drawn into: sweetx bit 0x80 is clear", n);
++	}
++	if (!on) {
++		return (struct rwa_target){ 0, 0 };
++	}
++	return (struct rwa_target){ level > UINT32_MAX ? UINT32_MAX : (unsigned)level,
++				    slice > UINT32_MAX ? UINT32_MAX : (unsigned)slice };
++}
++
+ - (instancetype)initWithRedwoodCommandBuffer:(RedwoodMetalCommandBuffer *)commandBuffer
+ 				  descriptor:(MTLRenderPassDescriptor *)descriptor
+ {
+@@ -7482,6 +7550,7 @@ - (instancetype)initWithRedwoodCommandBuffer:(RedwoodMetalCommandBuffer *)comman
+ 		return nil;
+ 	}
+ 	_commandBuffer = commandBuffer;
++	_hasTargets = (rwd_sweetx() & RWD_SWEETX_TARGET) != 0;   /* 0037 */
+ 
+ 	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
+ 	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
+@@ -7495,6 +7564,7 @@ - (instancetype)initWithRedwoodCommandBuffer:(RedwoodMetalCommandBuffer *)comman
+ 		}
+ 		_color[i] = texture;
+ 		_colorCount = i + 1;
++		_colorTarget[i] = rw_attachment_target(attachment, "a colour attachment");   /* 0037 */
+ 		/*
+ 		 * A resolve is the one thing a multisample pass asks for that this driver
+ 		 * cannot do, and it is said out loud rather than ignored. The compiler
+@@ -7555,8 +7625,18 @@ - (instancetype)initWithRedwoodCommandBuffer:(RedwoodMetalCommandBuffer *)comman
+ 		rw_print("the depth attachment and the stencil attachment are two "
+ 		         "different textures; one texture carries both aspects here, so this "
+ 		         "pass is encoded with neither\n");
++	} else if (_hasTargets && ztex != nil && stex != nil &&
++		   ([za level] != [sa level] || [za slice] != [sa slice])) {
++		rw_print("the depth attachment and the stencil attachment are two levels or "
++		         "slices of one texture; one carries both aspects here, so this pass is "
++		         "encoded with neither\n");   /* 0037 */
+ 	} else {
+ 		_depth = ztex != nil ? ztex : stex;
++		if (_depth != nil) {   /* 0037 */
++			_depthTarget = rw_attachment_target(
++			    ztex != nil ? (MTLRenderPassAttachmentDescriptor *)za : sa,
++			    "the depth attachment");
++		}
+ 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
+ 			_clearDepth = (float)[za clearDepth];
+ 			_clearsDepth = YES;
+@@ -7692,9 +7772,15 @@ - (void)setViewport:(MTLViewport)viewport
+ {
+ 	static unsigned long ignored;
+ 	id first = _colorCount > 0 ? _color[0] : _depth;
++	/* 0037: of the level drawn into; without sweetx bit 0x80 that is level 0 */
++	unsigned level = _colorCount > 0 ? _colorTarget[0].level : _depthTarget.level;
+ 	NSUInteger w = [first width], h = [first height];
+ 	unsigned long n;
+ 
++	if (level != 0 && level < 32) {
++		w = MAX(w >> level, 1u);
++		h = MAX(h >> level, 1u);
++	}
+ 	if (rwd_sweetx() & RWD_SWEETX_VIEWPORT) {
+ 		RW_ONCE("viewport rectangles: passed to the library (sweetx bit 0x40)\n");
+ 		_viewport[0] = viewport.originX;
+@@ -7816,6 +7902,9 @@ - (void)recordDraw:(NSUInteger)primitive
+ 		work->color[i] = _color[i];
+ 	}
+ 	work->depth = _depth;
++	memcpy(work->colorTarget, _colorTarget, sizeof(work->colorTarget));   /* 0037 */
++	work->depthTarget = _depthTarget;
++	work->hasTargets = _hasTargets;
+ 	work->depthStencilState = _depthStencilState;
+ 	/* The load actions go with the first draw that is RECORDED -- every refusal is
+ 	 * above -- and then they are gone: a Clear is the start of the pass, and carried
+@@ -8910,6 +8999,9 @@ - (void)recordPendingClear
+ 	memcpy(work->clearColors, _clearColors, sizeof(work->clearColors));
+ 	work->clearColorMask = _clearColorMask;
+ 	work->depth = _depth;
++	memcpy(work->colorTarget, _colorTarget, sizeof(work->colorTarget));   /* 0037 */
++	work->depthTarget = _depthTarget;
++	work->hasTargets = _hasTargets;
+ 	work->clearDepth = _clearDepth;
+ 	work->clearStencil = _clearStencil;
+ 	work->clearsDepth = _clearsDepth;

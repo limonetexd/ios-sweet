@@ -15,11 +15,14 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#import <dirent.h>
+#import <pwd.h>
 #import <setjmp.h>
 #import <signal.h>
 #import <stdarg.h>
 #import <stdio.h>
 #import <string.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <time.h>
 #import <unistd.h>
@@ -37,6 +40,8 @@ static const char *kShaderSource =
 	"fragment float4 fs_color(VOut in [[stage_in]], constant float4 &c [[buffer(0)]]) { return c; }\n"
 	"fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
 	"  constexpr sampler s(filter::nearest, address::clamp_to_edge); return t.sample(s, in.uv); }\n"
+	"fragment float4 fs_lod(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float4 &c [[buffer(0)]]) {\n"
+	"  constexpr sampler s(filter::nearest, mip_filter::nearest, address::clamp_to_edge); return t.sample(s, in.uv, level(c.x)); }\n"
 	"fragment float4 fs_fwidth(VOut in [[stage_in]]) { return float4(fwidth(in.uv.x * 64.0) * 0.5, 0.0, 0.0, 1.0); }\n"
 	"kernel void k_double(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = i * 2; }\n";
 
@@ -1678,6 +1683,218 @@ t31(void)
 	return R_PASS;
 }
 
+/*
+ * 32 (metal 0037, sweetx bit 0x80): a pyramid as a blur draws it. Level 0 is 4x4 blocks of colour;
+ * one command buffer draws level 1 while sampling level 0 of the same texture, then level 2 while
+ * sampling level 1, no viewport set. Every pixel of levels 0 to 3 is checked: 1 and 2 hold the blocks,
+ * 0 is as written and 3 as filled. Then slice 1 of a two-slice array is cleared and drawn, slice 0
+ * untouched.
+ */
+static void
+blockBGRA(int bx, int by, uint8_t out[4])
+{
+	out[0] = (uint8_t)(bx * 16 + 3);
+	out[1] = (uint8_t)(by * 16 + 5);
+	out[2] = (uint8_t)((bx ^ by) * 16 + 7);
+	out[3] = 255;
+}
+
+static id<MTLRenderCommandEncoder>
+targetPass(id<MTLCommandBuffer> cb, id<MTLTexture> t, NSUInteger level, NSUInteger slice)
+{
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = t;
+	rp.colorAttachments[0].level = level;
+	rp.colorAttachments[0].slice = slice;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+	return [cb renderCommandEncoderWithDescriptor:rp];
+}
+
+static int
+t32(void)
+{
+	if (!(sweetx() & 0x80)) {
+		return skip("sweetx bit 0x80 is clear");
+	}
+	if (!g_q) {
+		return skip("no queue");
+	}
+	id<MTLRenderPipelineState> lodp = makePipe(@"fs_lod", MTLPixelFormatInvalid, NO);
+	id<MTLRenderPipelineState> colp = lodp ? makePipe(@"fs_color", MTLPixelFormatInvalid, NO) : nil;
+	if (!colp) {
+		return g_pr;
+	}
+	id<MTLTexture> t = newTex(MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
+		MTLStorageModeShared, YES);
+	if (!t || [t mipmapLevelCount] < 4) {
+		return fail("mipmapped target nil or %d levels", (int)[t mipmapLevelCount]);
+	}
+	static uint8_t px[W * H * 4];
+	for (int l = 0; l < 4; l++) {
+		for (int y = 0; y < H >> l; y++) {
+			for (int x = 0; x < W >> l; x++) {
+				uint8_t *p = px + (y * (W >> l) + x) * 4;
+				memset(p, 0x40 + l, 4);
+				if (l == 0) {
+					blockBGRA(x / 4, y / 4, p);
+				}
+			}
+		}
+		[t replaceRegion:MTLRegionMake2D(0, 0, W >> l, H >> l) mipmapLevel:(NSUInteger)l withBytes:px
+			bytesPerRow:(NSUInteger)(W >> l) * 4];
+	}
+	id<MTLCommandBuffer> cb = [g_q commandBuffer];
+	for (int l = 1; l < 3; l++) {
+		id<MTLRenderCommandEncoder> e = cb ? targetPass(cb, t, (NSUInteger)l, 0) : nil;
+		if (!e) {
+			return fail("render encoder nil (level %d)", l);
+		}
+		const float lod[4] = { (float)(l - 1), 0, 0, 0 };
+		[e setRenderPipelineState:lodp];
+		[e setFragmentTexture:t atIndex:0];
+		if (!draw(e, kQuad, 4, MTLPrimitiveTypeTriangleStrip, lod, 0.0f)) {
+			return R_FAIL;
+		}
+		[e endEncoding];
+	}
+	if (!finish(cb, "pyramid")) {
+		return R_FAIL;
+	}
+	for (int l = 0; l < 4; l++) {
+		int bad = 0, w = W >> l, h = H >> l;
+		[t getBytes:px bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h)
+			mipmapLevel:(NSUInteger)l];
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				uint8_t want[4] = { 0x43, 0x43, 0x43, 0x43 };
+				const uint8_t *p = px + (y * w + x) * 4;
+				if (l < 3) {
+					blockBGRA((x << l) / 4, (y << l) / 4, want);
+				}
+				for (int i = 0; i < 4; i++) {
+					int d = p[i] - want[i];
+					if (d < -1 || d > 1) {
+						if (bad++ == 0) {
+							fail("level %d px(%d,%d) BGRA got %u,%u,%u,%u want %u,%u,%u,%u", l, x, y, p[0],
+								p[1], p[2], p[3], want[0], want[1], want[2], want[3]);
+						}
+						break;
+					}
+				}
+			}
+		}
+		if (bad) {
+			size_t n = strlen(g_why);
+			snprintf(g_why + n, sizeof(g_why) - n, " (%d of %d wrong)", bad, w * h);
+			return R_FAIL;
+		}
+	}
+
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		width:W height:H mipmapped:NO];
+	d.textureType = MTLTextureType2DArray;
+	d.arrayLength = 2;
+	d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> a = [g_dev newTextureWithDescriptor:d];
+	if (!a) {
+		return fail("2D array nil");
+	}
+	memset(px, 0x40, sizeof(px));
+	for (NSUInteger s = 0; s < 2; s++) {
+		[a replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 slice:s withBytes:px bytesPerRow:W * 4
+			bytesPerImage:0];
+	}
+	cb = [g_q commandBuffer];
+	id<MTLRenderCommandEncoder> e = cb ? targetPass(cb, a, 0, 1) : nil;
+	if (!e) {
+		return fail("render encoder nil (slice 1)");
+	}
+	const float col[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
+	const Vtx left[4] = { { -1, -1, 0, 1 }, { 0, -1, 1, 1 }, { -1, 1, 0, 0 }, { 0, 1, 1, 0 } };
+	[e setRenderPipelineState:colp];
+	if (!draw(e, left, 4, MTLPrimitiveTypeTriangleStrip, col, 0.0f)) {
+		return R_FAIL;
+	}
+	[e endEncoding];
+	if (!finish(cb, "slice")) {
+		return R_FAIL;
+	}
+	for (NSUInteger s = 0; s < 2; s++) {
+		[a getBytes:px bytesPerRow:W * 4 bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0
+			slice:s];
+		for (int y = 0; y < H; y++) {
+			for (int x = 0; x < W; x++) {
+				const float o = 0x40 / 255.0f;
+				if (!(s == 0 ? probe(px, W, x, y, o, o, o, o) : x < W / 2 ? probe(px, W, x, y, 1, .5f, .25f, 1)
+					: probe(px, W, x, y, 0, 0, 1, 1))) {
+					size_t n = strlen(g_why);
+					snprintf(g_why + n, sizeof(g_why) - n, " (slice %d)", (int)s);
+					return R_FAIL;
+				}
+			}
+		}
+	}
+	note("levels 1 and 2 from the level above, 0 and 3 untouched; slice 1 of 2");
+	return R_PASS;
+}
+
+/*
+ * 33 (metal 0042, sweetx bit 0x8000): the shaders of the tests above are on disk, in this user's home,
+ * within the 32 MB the cache may take. That what is read back draws right is for a second metaltest to
+ * say: every other test then runs on shaders from the disk, and the driver's own "ir3 disk cache" lines
+ * count hits where the first process had misses.
+ */
+static int
+t33(void)
+{
+	if (!(sweetx() & 0x8000)) {
+		return skip("sweetx bit 0x8000 is clear");
+	}
+	if (!g_q) {
+		return skip("no queue");
+	}
+	if (t08() != R_PASS) {	/* one shader at least */
+		return R_FAIL;
+	}
+	struct passwd *user = getpwuid(getuid());
+	if (!user) {
+		return fail("no home directory for uid %d", (int)getuid());
+	}
+	int files = 0;
+	long long bytes = 0;
+	char dir[512], sub[600], path[900];
+	snprintf(dir, sizeof(dir), "%s/Library/Caches/redwood-shaders/mesa_shader_cache", user->pw_dir);
+	for (int tries = 0; tries < 20 && files == 0; tries++) {	/* threads of low priority write them */
+		usleep(100000);
+		for (int i = 0; i < 256; i++) {
+			snprintf(sub, sizeof(sub), "%s/%02x", dir, i);
+			DIR *d = opendir(sub);
+			struct dirent *e;
+			struct stat sb;
+			while (d && (e = readdir(d)) != NULL) {
+				snprintf(path, sizeof(path), "%s/%s", sub, e->d_name);
+				if (e->d_name[0] != '.' && stat(path, &sb) == 0) {
+					files++;
+					bytes += (long long)sb.st_blocks * 512;
+				}
+			}
+			if (d) {
+				closedir(d);
+			}
+		}
+	}
+	if (files == 0) {
+		return fail("nothing in %s", dir);
+	}
+	if (bytes > 36LL << 20) {
+		return fail("%d files, %lld KB: more than 32 MB", files, bytes >> 10);
+	}
+	note("%d shaders, %lld KB; run metaltest again to draw with them", files, bytes >> 10);
+	return R_PASS;
+}
+
 typedef struct { const char *name; int (*fn)(void); unsigned timeout; } Test;
 
 int
@@ -1715,7 +1932,8 @@ main(int argc, char **argv)
 		{ "A8/R8 texture, unaligned row", t26, 10 }, { "ASTC 4x4 void-extent", t27, 10 },
 		{ "texture over a buffer sees later write", t28, 10 },
 		{ "viewport rect", t29, 10 }, { "copied LA08 iosurface, rows of 160", t30, 10 },
-		{ "1 px lines", t31, 10 },
+		{ "1 px lines", t31, 10 }, { "render into a level and a slice", t32, 10 },
+		{ "shaders kept on disk", t33, 10 },
 	};
 	int counts[3];
 	int tmo_in_row;

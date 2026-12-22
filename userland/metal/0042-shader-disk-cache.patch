@@ -1,0 +1,915 @@
+
+Subject: metal 0042: compiled shaders kept on disk between processes
+
+Every process compiled every shader again at every start, because Mesa's disk cache was off:
+-Dshader-cache=disabled, and an early return in ir3_disk_cache.c on Apple systems for want of
+an ELF build id. First-use compilation is one of two suspects for the small hitches when an
+animation starts at @2x (SPEC_BATCH_0200-2026-12-22.md; a correlation, not a proof).
+
+With boot-arg sweetx bit 0x8000 Mesa's cache is used, one file per shader, written to a
+temporary file and renamed, in <home of the uid>/Library/Caches/redwood-shaders, 32 MB at
+most. Where that cannot be written (an app's sandbox) there is no cache and one line says so.
+The key: LC_UUID of libredwoodair, chip, ir3's options and code-changing debug switches, the
+variant, and the NIR, which carries the AIR and all the frontend did to it. A short or damaged
+file is a miss, is deleted and written again.
+
+tools/mesa/ir3-disk-cache.patch is new and takes over the ir3_disk_cache.c part of
+freedreno-darwin.patch. It compiles the cache in on Darwin whatever -Dshader-cache says,
+because tools/metal-build.sh passes "disabled" to both stages.
+
+Log: "libredwoodair: shader cache: DIR" once, and "ir3 disk cache: H hits in X ms, M misses
+compiled in Y ms", the process's totals, at 1, 4, 16, 64... shaders.
+
+Host test: ir3_cache_test DIR FILE.metallib (ir3 itself, no GPU needed). Device: metaltest 33.
+Off: bit clear (the default); no directory is made, nothing is read or written.
+
+diff --git a/tools/mesa/air/air_metal.c b/tools/mesa/air/air_metal.c
+index c7427da..dff2ff9 100644
+--- a/tools/mesa/air/air_metal.c
++++ b/tools/mesa/air/air_metal.c
+@@ -739,6 +739,58 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
+       nir->info.fs.needs_quad_helper_invocations = needs_quad_helpers(nir);
+ }
+ 
++#ifdef GALLIUM_FREEDRENO
++/*
++ * metal 0042: with sweetx bit 0x8000 the shaders ir3 compiles are kept on disk and the next
++ * process that wants one reads it. Mesa's own cache does it (ir3_disk_cache.c says what is in
++ * the key) and takes its settings from the environment when the screen is made, so they are
++ * there for that long only: CoreAnimation's GL library may be in this process with an ir3 of its
++ * own. One file for each shader, written beside its name and renamed.
++ *
++ * One directory per user, in the home the user database gives, not $HOME: in an app's sandbox
++ * that is a place it cannot write, and there it goes without. Never an error.
++ */
++#include <errno.h>
++#include <limits.h>
++#include <pwd.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#define RWA_SWEETX_SHADERCACHE 0x8000u
++
++static bool
++shader_cache_begin(void)
++{
++   static bool said;
++   struct passwd pwd, *user = NULL;
++   char names[1024], dir[PATH_MAX];
++   if (!(sweetx_bits() & RWA_SWEETX_SHADERCACHE))
++      return false;
++   if (getpwuid_r(getuid(), &pwd, names, sizeof(names), &user) != 0 || !user)
++      return false;
++   snprintf(dir, sizeof(dir), "%s/Library/Caches/redwood-shaders", user->pw_dir);
++   bool usable = (mkdir(dir, 0700) == 0 || errno == EEXIST) && access(dir, W_OK) == 0;
++   if (!said)
++      fprintf(stderr, "libredwoodair: shader cache: %s%s%s\n", dir, usable ? "" : ": none, ",
++              usable ? "" : strerror(errno));
++   said = true;
++   if (!usable)
++      return false;
++   setenv("MESA_DISK_CACHE_MULTI_FILE", "true", 1);
++   setenv("MESA_SHADER_CACHE_MAX_SIZE", "32M", 1);
++   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
++   return true;
++}
++
++static void
++shader_cache_end(void)
++{
++   unsetenv("MESA_SHADER_CACHE_DIR");
++   unsetenv("MESA_SHADER_CACHE_MAX_SIZE");
++   unsetenv("MESA_DISK_CACHE_MULTI_FILE");
++}
++#endif
++
+ struct rwa_device *
+ rwa_device_open(char *why, size_t why_size)
+ {
+@@ -803,7 +855,10 @@ rwa_device_open(char *why, size_t why_size)
+          options_parsed = true;
+       }
+ 
++      bool cache_on = shader_cache_begin();   /* 0042 */
+       device->screen = fd_drm_screen_create_renderonly(fd, NULL, &config);
++      if (cache_on)
++         shader_cache_end();
+       if (!device->screen) {
+          say(why, why_size, "the kernel's msm device opened but freedreno made no screen "
+                             "for it, so this GPU is present and unusable");
+diff --git a/tools/mesa/air/ir3_cache_test.c b/tools/mesa/air/ir3_cache_test.c
+new file mode 100644
+index 0000000..23e1a24
+--- /dev/null
++++ b/tools/mesa/air/ir3_cache_test.c
+@@ -0,0 +1,366 @@
++/*
++ * ir3_cache_test: the shader disk cache (metal 0042) with the Adreno's compiler and no Adreno.
++ *
++ *   ir3_cache_test DIR FILE.metallib            every case below, in an empty DIR
++ *   ir3_cache_test --once DIR FILE.metallib     one pass: prints "hits H misses M sum S", so that
++ *                                               two builds, two environments or many processes at
++ *                                               once can be compared from a shell
++ *
++ * Every function of the library is compiled for the Adreno 618. What must hold everywhere is
++ * that a variant is the same, bit for bit, wherever it came from: compiled, or read from a
++ * file that is whole, cut short, damaged or not there.
++ */
++#include <dirent.h>
++#include <err.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "freedreno_dev_info.h"
++#include "ir3/ir3_compiler.h"
++#include "ir3/ir3_nir.h"
++#include "ir3/ir3_shader.h"
++
++#include "compiler/air/nir_air.h"
++#include "compiler/glsl_types.h"
++#include "util/crc32.h"
++#include "util/disk_cache.h"
++
++#define MAX_FUNCTIONS 64
++#define MAX_FILES     4096
++
++static struct air_metallib lib;
++static char files[MAX_FILES][1024];
++static unsigned num_files;
++static unsigned failed;
++
++static void
++check(bool ok, const char *what)
++{
++   printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++   failed += !ok;
++}
++
++/* The entries under `dir`, and what they take. */
++static uint64_t
++scan(const char *dir)
++{
++   uint64_t total = 0;
++   num_files = 0;
++   for (unsigned i = 0; i < 256; i++) {
++      char sub[600];
++      snprintf(sub, sizeof(sub), "%s/mesa_shader_cache/%02x", dir, i);
++      DIR *d = opendir(sub);
++      if (!d)
++         continue;
++      struct dirent *e;
++      while ((e = readdir(d)) != NULL) {
++         struct stat sb;
++         if (e->d_name[0] == '.' || num_files == MAX_FILES)
++            continue;
++         snprintf(files[num_files], sizeof(files[0]), "%s/%s", sub, e->d_name);
++         if (stat(files[num_files], &sb) == 0) {
++            total += sb.st_blocks * 512;
++            num_files++;
++         }
++      }
++      closedir(d);
++   }
++   return total;
++}
++
++static void
++empty(const char *dir)
++{
++   char index[600];
++   scan(dir);
++   for (unsigned i = 0; i < num_files; i++)
++      unlink(files[i]);
++   snprintf(index, sizeof(index), "%s/mesa_shader_cache/index", dir);
++   unlink(index);
++}
++
++static uint32_t
++sum_variant(uint32_t sum, const struct ir3_shader_variant *v)
++{
++   const struct ir3_const_state *cs = ir3_const_state(v);
++   uint32_t part[] = {
++      sum,
++      util_hash_crc32(v->bin, v->info.size),
++      util_hash_crc32(cs->immediates, cs->immediates_size * sizeof(cs->immediates[0])),
++      v->info.size, v->info.sizedwords, v->info.max_reg, v->info.max_half_reg, v->instrlen,
++      v->constlen, v->inputs_count, v->outputs_count, v->total_in, v->need_pixlod,
++      v->need_full_quad, v->cs.req_local_mem, v->cs.force_linear_dispatch,
++      cs->immediates_size, cs->ubo_state.size,
++   };
++   return util_hash_crc32(part, sizeof(part));
++}
++
++struct pass {
++   unsigned gpu;           /* 0: the 618 */
++   unsigned key;           /* ucp_enables of the first of `keys` variants */
++   unsigned keys;          /* 0: one */
++   bool other_options;
++   unsigned local_mem;
++};
++
++/* Compiles the whole library with a compiler of its own, which opens the cache as a new process
++ * would, and waits for what it wrote. */
++static uint32_t
++run(struct pass p, unsigned *hits, unsigned *misses)
++{
++   struct ir3_disk_cache_stats before, after;
++   struct fd_dev_id dev_id = { .gpu_id = p.gpu ? p.gpu : 618 };
++   struct ir3_compiler_options options = { .lower_base_vertex = true,
++                                           .bindless_fb_read_slot = p.other_options };
++   struct ir3_compiler *compiler =
++      ir3_compiler_create(NULL, &dev_id, fd_dev_info_raw(&dev_id), &options);
++   uint32_t sum = 0;
++
++   ir3_disk_cache_get_stats(&before);
++   for (unsigned i = 0; i < lib.num_functions; i++) {
++      struct air_constant_value *fc;
++      struct air_shader_info info;
++      const char *why = NULL;
++      unsigned num_fc = air_module_function_constants(NULL, lib.functions[i].bitcode,
++                                                      lib.functions[i].bitcode_size, &fc);
++      const struct air_to_nir_options air_options = {
++         .constants = fc, .num_constants = num_fc, .library_wrapper = true,
++      };
++      nir_shader *nir = air_to_nir(NULL, lib.functions[i].bitcode, lib.functions[i].bitcode_size,
++                                   NULL, &air_options, ir3_get_compiler_options(compiler),
++                                   &info, &why);
++      if (!nir)
++         errx(1, "%s: %s", lib.functions[i].name, why);
++      NIR_PASS(_, nir, nir_lower_system_values);
++      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
++      NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
++               ir3_glsl_type_size, nir_lower_io_use_interpolated_input_intrinsics);
++      const struct ir3_shader_nir_options nir_options = {};
++      ir3_nir_lower_io_to_temporaries(nir);
++      ir3_finalize_nir(compiler, &nir_options, nir);
++
++      const struct ir3_shader_options shader_options = {
++         .api_wavesize = IR3_SINGLE_OR_DOUBLE, .real_wavesize = IR3_SINGLE_OR_DOUBLE,
++      };
++      struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &shader_options, NULL);
++      shader->cs.req_local_mem = p.local_mem;
++      for (unsigned k = 0; k < MAX2(p.keys, 1); k++) {
++         struct ir3_shader_key key = { .ucp_enables = p.key + k };
++         bool created = false;
++         struct ir3_shader_variant *v =
++            ir3_shader_get_variant(shader, &key, false, false, &created);
++         if (!v)
++            errx(1, "%s: no variant", lib.functions[i].name);
++         sum = sum_variant(sum, v);
++         if (v->binning)
++            sum = sum_variant(sum, v->binning);
++      }
++      ir3_shader_destroy(shader);
++   }
++   ir3_compiler_destroy(compiler);
++   ir3_disk_cache_get_stats(&after);
++   *hits = after.hits - before.hits;
++   *misses = after.misses - before.misses;
++   return sum;
++}
++
++static void *
++slurp(const char *path, size_t *size)
++{
++   int fd = open(path, O_RDONLY);
++   struct stat sb;
++   if (fd < 0 || fstat(fd, &sb) != 0)
++      err(1, "%s", path);
++   void *data = malloc(sb.st_size + 1);
++   if (read(fd, data, sb.st_size) != sb.st_size)
++      err(1, "%s", path);
++   close(fd);
++   *size = sb.st_size;
++   return data;
++}
++
++static void
++spill(const char *path, const void *data, size_t size)
++{
++   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
++   if (fd < 0 || write(fd, data, size) != (ssize_t)size)
++      err(1, "%s", path);
++   close(fd);
++}
++
++/* Entry `at` again with its contents cut to `keep` of 16 parts and everything around them right:
++ * the length, the checksum. Only the reader of the variant can tell. */
++static bool
++shorten(const char *path, unsigned keep)
++{
++   struct fd_dev_id dev_id = { .gpu_id = 618 };
++   struct ir3_compiler_options options = { .lower_base_vertex = true };
++   struct ir3_compiler *compiler =
++      ir3_compiler_create(NULL, &dev_id, fd_dev_info_raw(&dev_id), &options);
++   const char *name = strrchr(path, '/') + 1;
++   char hex[41];
++   cache_key key;
++   size_t size = 0;
++   snprintf(hex, sizeof(hex), "%.2s%s", name - 3, name);
++   for (unsigned i = 0; i < 20; i++) {
++      unsigned byte;
++      sscanf(hex + 2 * i, "%2x", &byte);
++      key[i] = byte;
++   }
++   uint8_t *data = disk_cache_get(compiler->disk_cache, key, &size);
++   if (data) {
++      disk_cache_remove(compiler->disk_cache, key);
++      disk_cache_put(compiler->disk_cache, key, data, size * keep / 16, NULL);
++      free(data);
++   }
++   ir3_compiler_destroy(compiler);
++   return data != NULL;
++}
++
++int
++main(int argc, char **argv)
++{
++   bool once = argc == 4 && !strcmp(argv[1], "--once");
++   if (argc != 3 && !once)
++      errx(2, "usage: ir3_cache_test [--once] DIR FILE.metallib");
++   const char *dir = argv[argc - 2], *why = NULL;
++   size_t size;
++   void *data = slurp(argv[argc - 1], &size);
++   if (!air_metallib_parse(NULL, data, size, &lib, &why))
++      errx(2, "%s: %s", argv[argc - 1], why);
++   if (lib.num_functions > MAX_FUNCTIONS)
++      lib.num_functions = MAX_FUNCTIONS;
++   glsl_type_singleton_init_or_ref();
++
++   unsigned hits, misses;
++   const unsigned n = lib.num_functions;
++   if (once) {
++      setenv("MESA_DISK_CACHE_MULTI_FILE", "true", 1);
++      setenv("MESA_SHADER_CACHE_DIR", dir, 1);
++      uint32_t sum = run((struct pass){0}, &hits, &misses);
++      printf("hits %u misses %u sum %08x\n", hits, misses, sum);
++      return 0;
++   }
++
++   /* no directory named: the way it is with the bit off */
++   unsetenv("MESA_SHADER_CACHE_DIR");
++   const uint32_t want = run((struct pass){0}, &hits, &misses);
++   check(hits == 0 && misses == 0 && scan(dir) == 0, "no directory: no cache, nothing written");
++
++   setenv("MESA_DISK_CACHE_MULTI_FILE", "true", 1);
++   setenv("MESA_SHADER_CACHE_MAX_SIZE", "32M", 1);
++   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
++   uint32_t sum = run((struct pass){0}, &hits, &misses);
++   scan(dir);
++   check(sum == want && hits == 0 && misses == n && num_files == n, "first run: all misses, stored");
++   sum = run((struct pass){0}, &hits, &misses);
++   check(sum == want && hits == n && misses == 0, "second run: all hits, the same variants");
++
++   /* what must not be taken for the same shader */
++   run((struct pass){ .gpu = 630 }, &hits, &misses);
++   check(hits == 0, "another chip: no hit");
++   run((struct pass){ .other_options = true }, &hits, &misses);
++   check(hits == 0, "another compiler option: no hit");
++   run((struct pass){ .key = 1 }, &hits, &misses);
++   check(hits == 0, "another variant key: no hit");
++   run((struct pass){ .local_mem = 64 }, &hits, &misses);
++   check(hits == 0, "another threadgroup memory size: no hit");
++   setenv("GCM", "1", 1);
++   run((struct pass){0}, &hits, &misses);
++   unsetenv("GCM");
++   check(hits == 0, "another compiler switch in the environment: no hit");
++
++   /* damage: each entry of the first run in turn, the others left alone */
++   empty(dir);
++   run((struct pass){0}, &hits, &misses);
++   scan(dir);
++   static char entry[MAX_FUNCTIONS][1024];
++   for (unsigned i = 0; i < n; i++)
++      strcpy(entry[i], files[i]);
++   unsigned cuts = 0, bad_cuts = 0, flips = 0, bad_flips = 0, taken = 0, shorts = 0, bad_shorts = 0;
++   for (unsigned i = 0; i < n; i++) {
++      size_t whole;
++      uint8_t *good = slurp(entry[i], &whole);
++      for (unsigned c = 0; c < 24; c++) {
++         spill(entry[i], good, c < 12 ? c * 8 : whole * (c - 12) / 12);
++         sum = run((struct pass){0}, &hits, &misses);
++         cuts++;
++         bad_cuts += sum != want || misses != 1 || hits != n - 1;
++         sum = run((struct pass){0}, &hits, &misses);   /* and it was written again */
++         bad_cuts += sum != want || misses != 0;
++      }
++      for (size_t at = 0; at < whole; at += at < 160 ? 1 : 97) {
++         good[at] ^= 0x41;
++         spill(entry[i], good, whole);
++         good[at] ^= 0x41;
++         sum = run((struct pass){0}, &hits, &misses);
++         flips++;
++         bad_flips += sum != want;
++         taken += misses == 0;
++      }
++      spill(entry[i], good, whole);
++      for (unsigned keep = 1; keep < 16; keep++) {   /* zlib's bound in Mesa has no room for 0 */
++         if (!shorten(entry[i], keep))
++            errx(1, "%s: not read back", entry[i]);
++         sum = run((struct pass){0}, &hits, &misses);
++         shorts++;
++         bad_shorts += sum != want || misses != 1;
++      }
++      free(good);
++   }
++   printf("      %u cuts, %u damaged bytes (%u in a field that changes nothing), %u short contents\n",
++          cuts, flips, taken, shorts);
++   check(bad_cuts == 0, "a file cut short: a miss, compiled, written again");
++   check(bad_flips == 0, "a damaged byte: never a different variant");
++   check(bad_shorts == 0, "contents too short under a right checksum: a miss");
++
++   /* The bound. Mesa makes room by taking the oldest entry of one of 256 directories, so it needs
++    * a few entries in each to hold: 2 MB is some 500 of 4 KB, the 32 of the phone 8000. */
++   empty(dir);
++   setenv("MESA_SHADER_CACHE_MAX_SIZE", "2M", 1);
++   run((struct pass){ .keys = 256 }, &hits, &misses);
++   uint64_t used = scan(dir);
++   printf("      %u variants made, %u kept, %llu KB of 2048\n", misses, num_files,
++          (unsigned long long)(used >> 10));
++   check(num_files < misses && used > 1024 << 10 && used <= 2304 << 10, "the size is bounded");
++   char index[600];
++   snprintf(index, sizeof(index), "%s/mesa_shader_cache/index", dir);
++   unlink(index);
++   run((struct pass){ .local_mem = 64, .keys = 256 }, &hits, &misses);
++   used = scan(dir);
++   printf("      %u more without the index: %llu KB of 2048\n", misses,
++          (unsigned long long)(used >> 10));
++   check(used <= 2304 << 10, "and still is when the index is lost");
++
++   /* an index that says the cache is full many times over: every write would throw 8 out */
++   empty(dir);
++   setenv("MESA_SHADER_CACHE_MAX_SIZE", "32M", 1);
++   run((struct pass){0}, &hits, &misses);
++   int fd = open(index, O_WRONLY);
++   if (fd < 0 || pwrite(fd, "\xff\xff\xff\xff\xff\xff\xff\x7f", 8, 0) != 8)
++      err(1, "%s", index);
++   close(fd);
++   run((struct pass){ .key = 1, .keys = 8 }, &hits, &misses);
++   run((struct pass){0}, &hits, &misses);
++   check(hits == n && misses == 0, "an index of nonsense: measured again, nothing thrown out");
++
++   /* nowhere to write */
++   empty(dir);
++   char sub[600];
++   snprintf(sub, sizeof(sub), "%s/mesa_shader_cache", dir);
++   chmod(sub, 0500);
++   sum = run((struct pass){0}, &hits, &misses);
++   chmod(sub, 0700);
++   scan(dir);
++   check(sum == want && hits == 0 && num_files == 0, "a directory that cannot be written: goes on");
++   setenv("MESA_SHADER_CACHE_DIR", argv[argc - 1], 1);
++   sum = run((struct pass){0}, &hits, &misses);
++   check(sum == want && hits == 0, "a file in the directory's place: goes on");
++
++   printf("%u failed\n", failed);
++   return failed != 0;
++}
+diff --git a/tools/mesa/freedreno-darwin.patch b/tools/mesa/freedreno-darwin.patch
+index 7457470..cdb55e1 100644
+--- a/tools/mesa/freedreno-darwin.patch
++++ b/tools/mesa/freedreno-darwin.patch
+@@ -102,27 +102,6 @@
+     tv->tv_sec = t.tv_sec + ns / NSEC_PER_SEC;
+     tv->tv_nsec = t.tv_nsec + ns % NSEC_PER_SEC;
+     if (tv->tv_nsec >= NSEC_PER_SEC) { /* handle nsec overflow */
+---- a/src/freedreno/ir3/ir3_disk_cache.c
+-+++ b/src/freedreno/ir3/ir3_disk_cache.c
+-@@ -33,6 +33,10 @@
+-    if (ir3_shader_debug & IR3_DBG_NOCACHE)
+-       return;
+- 
+-+#ifdef __APPLE__
+-+   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
+-+   return;
+-+#else
+-    const char *renderer = fd_dev_name(compiler->dev_id);
+-    const struct build_id_note *note =
+-       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+-@@ -46,6 +50,7 @@
+- 
+-    uint64_t driver_flags = ir3_shader_debug_hash_key();
+-    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+-+#endif
+- }
+- 
+- void
+ --- a/src/freedreno/meson.build
+ +++ b/src/freedreno/meson.build
+ @@ -22,7 +22,7 @@
+diff --git a/tools/mesa/ir3-disk-cache.patch b/tools/mesa/ir3-disk-cache.patch
+new file mode 100644
+index 0000000..27e37d8
+--- /dev/null
++++ b/tools/mesa/ir3-disk-cache.patch
+@@ -0,0 +1,406 @@
++Shaders compiled by ir3 are kept on disk between processes, on Darwin too.
++
++Mesa's cache was off there: a Mach-O library has no ELF build id to tell one build's shaders
++from another's. It has an LC_UUID, which is as good. The key is that, the chip, the options ir3
++is made with, its debug switches that change code, the variant and the NIR, which is where the
++AIR and everything the frontend did to it end up.
++
++It is compiled in whatever -Dshader-cache says, and does nothing until MESA_SHADER_CACHE_DIR
++is there when a screen is made: rwa_device_open (tools/mesa/air/air_metal.c) puts it there.
++
++A file that is cut short or damaged is a miss: it is deleted and the shader compiled and
++written again. Mesa checks a CRC; the rest here is where it trusted a file beyond that, or
++stopped on an assertion. The index file holds the size that bounds the cache; when it is lost
++or makes no sense the files are measured.
++
++ir3_cache_test (tools/mesa/air/ir3_cache_test.c) tests all of it without a GPU.
++
++--- a/meson.build
+++++ b/meson.build
++@@ -990,6 +990,12 @@
++ with_shader_cache = get_option('shader-cache') \
++   .require(host_machine.system() != 'windows', error_message : 'Shader Cache does not currently work on Windows') \
++   .allowed()
+++if host_machine.system() == 'darwin'
+++  # Darwin on redwood, metal 0042: built in whatever -Dshader-cache says, so that the patch
+++  # that needs it brings it. It does nothing until rwa_device_open names a directory
+++  # (ir3_disk_cache_init, boot-arg sweetx bit 0x8000).
+++  with_shader_cache = true
+++endif
++ 
++ if with_shader_cache
++   pre_args += '-DENABLE_SHADER_CACHE'
++--- a/src/util/compress.c
+++++ b/src/util/compress.c
++@@ -147,16 +147,15 @@
++       return false;
++ 
++    ret = inflate(&strm, Z_NO_FLUSH);
++-   assert(ret != Z_STREAM_ERROR);  /* state not clobbered */
++ 
++    /* Unless there was an error we should have decompressed everything in one
++     * go as we know the uncompressed file size.
++     */
++-   if (ret != Z_STREAM_END) {
+++   /* metal 0042: and exactly as much as was said, or the size was damaged on the disk */
+++   if (ret != Z_STREAM_END || strm.avail_out != 0) {
++       (void)inflateEnd(&strm);
++       return false;
++    }
++-   assert(strm.avail_out == 0);
++ 
++    /* clean up and return */
++    (void)inflateEnd(&strm);
++--- a/src/util/disk_cache.c
+++++ b/src/util/disk_cache.c
++@@ -153,11 +153,11 @@
++ 
++    cache->stats.enabled = debug_get_bool_option("MESA_SHADER_CACHE_SHOW_STATS",
++                                                 false);
+++
+++   cache->max_size = max_size;   /* metal 0042: before the index, which is checked against it */
++ 
++    if (!disk_cache_mmap_cache_index(local, cache, path))
++       goto path_fail;
++-
++-   cache->max_size = max_size;
++ 
++    if (cache->type == DISK_CACHE_DATABASE)
++       mesa_cache_db_multipart_set_size_limit(&cache->cache_db, cache->max_size);
++--- a/src/util/disk_cache_os.c
+++++ b/src/util/disk_cache_os.c
++@@ -555,10 +555,8 @@
++       goto fail;
++ 
++    /* Check for extremely unlikely hash collisions */
++-   if (memcmp(cache->driver_keys_blob, keys_blob, header_size) != 0) {
++-      assert(!"Mesa cache keys mismatch!");
++-      goto fail;
++-   }
+++   if (memcmp(cache->driver_keys_blob, keys_blob, header_size) != 0)
+++      goto fail;   /* metal 0042: not an assertion: a damaged file gets here too */
++ 
++    uint32_t md_type = blob_read_uint32(&ci_blob_reader);
++    if (ci_blob_reader.overrun)
++@@ -647,8 +645,13 @@
++ 
++     uint8_t *uncompressed_data =
++        parse_and_validate_cache_item(cache, data, sb.st_size, size);
++-   if (!uncompressed_data)
+++   if (!uncompressed_data) {
+++      /* metal 0042: damaged. The writer leaves a file that exists alone, so it has to go or
+++       * this shader is compiled again for ever. */
+++      if (unlink(filename) == 0)
+++         p_atomic_add(&cache->size->value, - (uint64_t)sb.st_blocks * 512);
++       goto fail;
+++   }
++ 
++    free(data);
++    free(filename);
++@@ -1083,12 +1086,37 @@
++    free(marker_path);
++ }
++ 
+++/* metal 0042: what the entries take on the disk, as the index counts it */
+++static uint64_t
+++disk_cache_measure(const char *path)
+++{
+++   uint64_t total = 0;
+++   for (unsigned i = 0; i < 256; i++) {
+++      char *sub;
+++      if (asprintf(&sub, "%s/%02x", path, i) == -1)
+++         return total;
+++      DIR *dir = opendir(sub);
+++      free(sub);
+++      if (!dir)
+++         continue;
+++      struct dirent *entry;
+++      struct stat sb;
+++      while ((entry = readdir(dir)) != NULL)
+++         if (fstatat(dirfd(dir), entry->d_name, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
+++             is_regular_non_tmp_file(NULL, &sb, entry->d_name, strlen(entry->d_name)))
+++            total += sb.st_blocks * 512;
+++      closedir(dir);
+++   }
+++   return total;
+++}
+++
++ bool
++ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache,
++                             char *path)
++ {
++    int fd = -1;
++    bool mapped = false;
+++   bool damaged = false;
++ 
++    path = ralloc_asprintf(mem_ctx, "%s/index", cache->path);
++    if (path == NULL)
++@@ -1105,6 +1133,7 @@
++    /* Force the index file to be the expected size. */
++    size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;
++    if (sb.st_size != size) {
+++      damaged = true;
++ #if HAVE_POSIX_FALLOCATE
++       /* posix_fallocate() ensures disk space is allocated otherwise it
++        * fails if there is not enough space on the disk.
++@@ -1146,6 +1175,12 @@
++    cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
++    mapped = true;
++ 
+++   /* metal 0042: the size kept here is what bounds the cache. An index that is new or was cut
+++    * short says 0 whatever is on the disk, and one that says far more than the limit would
+++    * throw every new entry out: in both cases the entries are measured. */
+++   if (damaged || cache->size->value > 2 * cache->max_size)
+++      cache->size->value = disk_cache_measure(cache->path);
+++
++ path_fail:
++    if (fd != -1)
++       close(fd);
++--- a/src/freedreno/ir3/ir3_compiler.h
+++++ b/src/freedreno/ir3/ir3_compiler.h
++@@ -321,6 +321,14 @@
++                                          const struct ir3_compiler_options *options);
++ 
++ void ir3_disk_cache_init(struct ir3_compiler *compiler);
+++
+++/* metal 0042: what the disk cache did in this process so far; all zero when it is off. A hit's
+++ * time is reading and unpacking it, a miss's is compiling the shader and handing it over. */
+++struct ir3_disk_cache_stats {
+++   uint32_t hits, misses;
+++   uint64_t hit_ns, miss_ns;
+++};
+++void ir3_disk_cache_get_stats(struct ir3_disk_cache_stats *stats);
++ void ir3_disk_cache_init_shader_key(struct ir3_compiler *compiler,
++                                     struct ir3_shader *shader);
++ struct ir3_shader_variant *ir3_retrieve_variant(struct blob_reader *blob,
++--- a/src/gallium/drivers/freedreno/meson.build
+++++ b/src/gallium/drivers/freedreno/meson.build
++@@ -375,6 +375,17 @@
++   install : false,
++ )
++ 
+++# ir3_cache_test: the shader disk cache (metal 0042) with ir3 itself, which needs no GPU.
+++ir3_cache_test = executable(
+++  'ir3_cache_test',
+++  [files('../../../compiler/air/ir3_cache_test.c'), freedreno_xml_header_files],
+++  include_directories : freedreno_includes,
+++  dependencies : [idep_nir, idep_air, idep_mesautil],
+++  link_with : [libfreedreno, libfreedreno_drm, libfreedreno_ir3, libfreedreno_layout, libgallium],
+++  build_by_default : false,
+++  install : false,
+++)
+++
++ gmemtool = executable(
++   'gmemtool',
++   [
++--- a/src/freedreno/ir3/ir3_disk_cache.c
+++++ b/src/freedreno/ir3/ir3_disk_cache.c
++@@ -5,9 +5,17 @@
++ 
++ #include "nir_serialize.h"
++ 
+++#include "util/os_time.h"
+++#include "util/u_atomic.h"
+++
++ #include "ir3_compiler.h"
++ #include "ir3_nir.h"
++ 
+++#ifdef __APPLE__
+++#include <dlfcn.h>
+++#include <mach-o/loader.h>
+++#endif
+++
++ #define debug 0
++ 
++ /*
++@@ -27,12 +35,95 @@
++  * their draw-pass counterpart, both variants are serialized together.
++  */
++ 
+++static struct ir3_disk_cache_stats stats;   /* metal 0042 */
+++static __thread int64_t miss_began;
+++
++ void
+++ir3_disk_cache_get_stats(struct ir3_disk_cache_stats *out)
+++{
+++   out->hits = p_atomic_read(&stats.hits);
+++   out->misses = p_atomic_read(&stats.misses);
+++   out->hit_ns = p_atomic_read(&stats.hit_ns);
+++   out->miss_ns = p_atomic_read(&stats.miss_ns);
+++}
+++
+++/* One line with the process's totals, at 1, 4, 16, 64... shaders asked for. */
+++static void
+++count_lookup(bool hit, int64_t began)
+++{
+++   uint64_t ns = os_time_get_nano() - began;
+++   uint32_t n = hit ? p_atomic_inc_return(&stats.hits) + p_atomic_read(&stats.misses)
+++                    : p_atomic_read(&stats.hits) + p_atomic_read(&stats.misses);
+++   p_atomic_add(hit ? &stats.hit_ns : &stats.miss_ns, ns);
+++   if (n && !(n & (n - 1)) && (n & 0x55555555))
+++      fprintf(stderr, "ir3 disk cache: %u hits in %.1f ms, %u misses compiled in %.1f ms\n",
+++              p_atomic_read(&stats.hits), p_atomic_read(&stats.hit_ns) / 1e6,
+++              p_atomic_read(&stats.misses), p_atomic_read(&stats.miss_ns) / 1e6);
+++}
+++
+++#ifdef __APPLE__
+++/* The LC_UUID of the image this function is in, which the linker makes from what it links: one
+++ * build's shaders are never another's. */
+++static bool
+++image_uuid(uint8_t uuid[16])
+++{
+++   Dl_info info;
+++   if (!dladdr((const void *)ir3_disk_cache_init, &info) || !info.dli_fbase)
+++      return false;
+++   const struct mach_header_64 *header = info.dli_fbase;
+++   if (header->magic != MH_MAGIC_64)
+++      return false;
+++   const uint8_t *at = (const uint8_t *)(header + 1), *end = at + header->sizeofcmds;
+++   for (uint32_t i = 0; i < header->ncmds && at + sizeof(struct load_command) <= end; i++) {
+++      const struct load_command *lc = (const struct load_command *)at;
+++      if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+++         memcpy(uuid, ((const struct uuid_command *)at)->uuid, 16);
+++         return true;
+++      }
+++      if (lc->cmdsize == 0)
+++         break;
+++      at += lc->cmdsize;
+++   }
+++   return false;
+++}
+++#endif
+++
+++void
++ ir3_disk_cache_init(struct ir3_compiler *compiler)
++ {
++    if (ir3_shader_debug & IR3_DBG_NOCACHE)
++       return;
++ 
+++#ifdef __APPLE__
+++   /* metal 0042: only for a process that named a directory, which rwa_device_open does with
+++    * boot-arg sweetx bit 0x8000 and nothing else does. */
+++   uint8_t uuid[16];
+++   if (!getenv("MESA_SHADER_CACHE_DIR") || !image_uuid(uuid))
+++      return;
+++
+++   /* The build, and what ir3_shader_debug_hash_key leaves out: the options the driver made the
+++    * compiler with, and the two switches that are read from the environment. The chip is the
+++    * cache's own first argument, and everything before ir3 is in the NIR. */
+++   const struct ir3_compiler_options *o = &compiler->options;
+++   const int32_t options[] = {
+++      o->push_ubo_with_preamble, o->bindless_fb_read_descriptor, o->bindless_fb_read_slot,
+++      o->storage_16bit, o->storage_8bit, o->lower_base_vertex, o->shared_push_consts,
+++      o->dual_color_blend_by_location,
+++   };
+++   const char *gcm = getenv("GCM"), *features = getenv("FD_DEV_FEATURES");
+++   struct mesa_sha1 ctx;
+++   uint8_t sha1[20];
+++   char id[41];
+++   _mesa_sha1_init(&ctx);
+++   _mesa_sha1_update(&ctx, uuid, sizeof(uuid));
+++   _mesa_sha1_update(&ctx, options, sizeof(options));
+++   _mesa_sha1_update(&ctx, gcm ? gcm : "", gcm ? strlen(gcm) + 1 : 1);
+++   _mesa_sha1_update(&ctx, features ? features : "", features ? strlen(features) + 1 : 1);
+++   _mesa_sha1_final(&ctx, sha1);
+++   _mesa_sha1_format(id, sha1);
+++   compiler->disk_cache = disk_cache_create(fd_dev_name(compiler->dev_id), id,
+++                                            ir3_shader_debug_hash_key());
+++#else
++    const char *renderer = fd_dev_name(compiler->dev_id);
++    const struct build_id_note *note =
++       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
++@@ -46,6 +137,7 @@
++ 
++    uint64_t driver_flags = ir3_shader_debug_hash_key();
++    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+++#endif
++ }
++ 
++ void
++@@ -96,11 +188,38 @@
++    blob_write_bytes(&blob, &shader->cache_key, sizeof(shader->cache_key));
++    blob_write_bytes(&blob, &v->key, sizeof(v->key));
++    blob_write_uint8(&blob, v->binning_pass);
+++   /* metal 0042: what alloc_variant takes from the shader and the NIR does not say */
+++   blob_write_uint32(&blob, shader->cs.req_input_mem);
+++   blob_write_uint32(&blob, shader->cs.req_local_mem);
++ 
++    disk_cache_compute_key(shader->compiler->disk_cache, blob.data, blob.size,
++                           cache_key);
++ 
++    blob_finish(&blob);
+++}
+++
+++/* metal 0042: whether what is left of `blob` starts with one stored variant, whole. Asked before
+++ * any of it is copied: a variant half filled from the disk would then be compiled into. */
+++static bool
+++skip_variant(struct blob_reader *blob, bool binning_pass)
+++{
+++   const uint8_t *info = blob_read_bytes(blob, VARIANT_CACHE_SIZE);
+++   uint32_t size;
+++   if (blob->overrun)
+++      return false;
+++   memcpy(&size, info + offsetof(struct ir3_info, size), sizeof(size));
+++   blob_skip_bytes(blob, size);
+++   if (!binning_pass) {
+++      const uint8_t *state = blob_read_bytes(blob, sizeof(struct ir3_const_state));
+++      const struct ir3_const_state *cs = NULL;
+++      if (blob->overrun)
+++         return false;
+++      memcpy(&size, state + offsetof(struct ir3_const_state, immediates_size), sizeof(size));
+++      if (size > UINT32_MAX / sizeof(cs->immediates[0]))
+++         return false;
+++      blob_skip_bytes(blob, size * sizeof(cs->immediates[0]));
+++   }
+++   return !blob->overrun;
++ }
++ 
++ static void
++@@ -202,6 +321,7 @@
++       return false;
++ 
++    cache_key cache_key;
+++   int64_t began = os_time_get_nano();   /* metal 0042 */
++ 
++    compute_variant_key(shader, v, cache_key);
++ 
++@@ -217,10 +337,22 @@
++    if (debug)
++       fprintf(stderr, "%s\n", buffer ? "found" : "missing");
++ 
++-   if (!buffer)
+++   struct blob_reader blob;
+++   if (buffer) {
+++      blob_reader_init(&blob, buffer, size);
+++      if (!skip_variant(&blob, v->binning_pass) ||
+++          (v->binning && !skip_variant(&blob, true)) || blob.current != blob.end) {
+++         disk_cache_remove(shader->compiler->disk_cache, cache_key);
+++         free(buffer);
+++         buffer = NULL;
+++      }
+++   }
+++   if (!buffer) {
+++      p_atomic_inc(&stats.misses);
+++      miss_began = began;
++       return false;
+++   }
++ 
++-   struct blob_reader blob;
++    blob_reader_init(&blob, buffer, size);
++ 
++    retrieve_variant(&blob, v);
++@@ -229,6 +361,7 @@
++       retrieve_variant(&blob, v->binning);
++ 
++    free(buffer);
+++   count_lookup(true, began);
++ 
++    return true;
++ }
++@@ -260,4 +393,6 @@
++ 
++    disk_cache_put(shader->compiler->disk_cache, cache_key, blob.data, blob.size, NULL);
++    blob_finish(&blob);
+++   /* the same thread's ir3_disk_cache_retrieve, just before the compile (create_variant) */
+++   count_lookup(false, miss_began);
++ }

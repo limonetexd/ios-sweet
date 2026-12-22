@@ -27,6 +27,13 @@ fragment float4 fs_tex(VOut in [[stage_in]], texture2d<float> t [[texture(0)]])
 	return t.sample(s, in.uv);
 }
 
+// t32: one level of a texture, c.x says which
+fragment float4 fs_lod(VOut in [[stage_in]], texture2d<float> t [[texture(0)]], constant float4 &c [[buffer(0)]])
+{
+	constexpr sampler s(filter::nearest, mip_filter::nearest, address::clamp_to_edge);
+	return t.sample(s, in.uv, level(c.x));
+}
+
 // t25: fwidth(u * 64) is 1 on every pixel of the full-target quad (u grows by one per pixel in x, not in y)
 fragment float4 fs_fwidth(VOut in [[stage_in]])
 {
