@@ -5,17 +5,19 @@ before proposing a boot-arg. iOS 16.7 (option A). User, 2026-12-22: take the har
 of it at once because it works for them; if it does not, Wi-Fi alone first. Agent fan-outs are welcome; `CLAUDE.md` rules apply.
 
 ## State (2026-12-22, 16:10)
-- Phone: flash of `b2-0189.raw` + payload 0200 + hardware started 16:36 (`logs/flash-0200a.txt` says how it ended). Rollback `root/grow-test.raw`.
+- Phone: in fastboot, `userdata` = payload 0200 + hardware (26 of 26 chunks, 2026-12-22 16:50). Rollback `root/grow-test.raw`.
+- **0200a booted once** (17:08, everything on) and came back by itself after 634 s. Log: `logs/xnu-0200a.txt` (9648 lines, local only).
+  **The log is not analysed yet** and the user has not said what they saw. First look only: the GPU draws (fence 16100, so the new zap
+  address works), the WLAN SMMU stream is `ok`, the supply votes in the first lines complete. The user left and asked to stop here.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
 - Hardware userland: `tools/hw-build.sh` -> `~/Developer/ios-sweet-work/hw-userland/out`; firmware read from this phone (read-only)
   in `~/Developer/ios-sweet-work/firmware-sweet`, 38 files, hashes equal to the phone's. Never into git.
   `tools/metal-flash-test.sh` installs both (`tools/root-hardware.py`, `--undo` tested on a dummy root).
 - Shim: GPU zap region moved to 0x97f15000, the address in the live DT. The old one (0x97715000) is inside the ADSP's region.
-  `SWEET_ZAP_OLD=1` brings it back. **Not booted yet: first suspect if the GPU does not come up.**
+  `SWEET_ZAP_OLD=1` brings it back. The new address booted in 0200a.
 - Metal: 0035 (0x40), 0036 (0x10000), 0037 (level/slice, 0x80), 0038, 0042 (shader disk cache, 0x8000), 0044 (line width 0x80000, leading suspect of
   the missing icons). Never 0x40 without 0x80.
-- Nothing of 0185-0188, of the daemons or of metal 0035-0044 has run on the phone.
 
 ## Reviews and tests (all done, host or static only)
 - xnu 0187/0188 twice; metal 0035-0038, 0042 (lead), 0044: no blocker. Condition from 0037: `libredwoodair.dylib` and `RedwoodMetal` must come from
@@ -28,7 +30,8 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
    `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
    `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
    They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
-3. Flash with `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
+3. **Start here:** ask the user what they saw in 0200a (step 4) and triage its log. No flash is needed to boot 0200b or 0200z. For a new
+   payload: `tools/metal-flash-test.sh` (standing approval; product `sweet`; needs-recovery-path). USB wedges after it: Power + Volume down.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
 5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on

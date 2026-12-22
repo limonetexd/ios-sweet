@@ -793,9 +793,10 @@ Not done: 0197w (warm + stress for 0027 with metaltest; image `shim/out/shim-boo
 
 Fidelity: real device, one boot each: `partially-working` at most. Busy seconds are not the same screens in each boot.
 
-## 2026-12-22: batch 0200 before its first boot (host only)
+## 2026-12-22: batch 0200: host tests, then the first boot
 
 | date | build | procedure | expected | actual | artifacts |
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-22 | metal 0035-0038, 0042, 0044 together on a79ff07 + 0001-0034; Mac host only, softpipe, Mesa debugoptimized | `air_metal_test --draw-viewport`, `--draw-target`, `--draw-lines`, `--draw-scissor`, `--draw-deferred`, `--clear` with the shaders of the tests' own comments; `ir3_cache_test`; `drawable_test --refusals` with ASan/UBSan; `--draw-depth` (Depth32Float, Depth32Float_Stencil8), `--draw-blend`, `--pixel-formats`, `--textures`, `--draw`, `--clear` before and after the patches | all pass; output unchanged with the bits clear | viewport 23, target 46, lines 2, scissor 5, deferred 3, clear 6 cases, 0 failed; cache 0 failed; surface copies 0 of 161 failed; the before/after outputs are identical. Softpipe cannot show line width, tile layout or timing | payload in `metal-build/pay`: `libredwoodair.dylib` `b12a01a5...`, `RedwoodMetal` `03a249ee...`; the previous one in `pay-0199` |
 | 2026-12-22 | xnu 0185-0188, CI run 51091826115 (`46a24d2`) | build only; the new boot argument with the kernel's real parser on the Mac; `root-hardware.py` add, rerun, undo on a dummy root and add on copies of the real root's files | builds; the 38 parser cases pass; undo exact | as expected; two jobs added to launchd, bluetoothd's changed, nothing else. **Not booted** | kernel in `kernel-0188/xnu-kernel`; images 0200a, 0200b, 0200z |
+| 2026-12-22 | **0200a**, real device, first boot: kernel 0188, payload 0200, `SWEET_SCALE=2`, `sweetx=0xf80ff sweethw=0xf`, image `30badf75...` | `tools/metal-flash-test.sh` (26 of 26 chunks, 516 s; USB wedged, keys), then `tools/sweet-boot-test.sh` 900 s | wallpaper, icons, blur, Files; Wi-Fi, vibration, sound, Bluetooth | booted and returned by itself after 634 s. GPU draws with the zap region at 0x97f15000. **Features not judged yet**: log not analysed, no report from the user | `logs/xnu-0200a.txt` |
