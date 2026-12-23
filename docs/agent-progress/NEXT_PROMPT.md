@@ -14,9 +14,11 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 - **Speaker works** (fourth boot, 2026-12-23; with AirPods connected the sound goes there).
 - **Wi-Fi cause found:** the modem died in every boot of an image after its first (`TEST_LOG.md`, last row). Fix `userland/hw/0003`, wland `f165a232...`,
   being flashed as 0200a-5. Proof needed: **two boots in a row of the same image**, both with `hyp_assign e1001000` and no modem ERR-FATAL.
-- **0201a** `a0467c38...` = 0200a plus `sweetquiesce=1 sweetoslog=mediaserverd` (`debug=8`, no `keepsyms=1`, no `sweet_surfclear_ms=0`; 606 characters;
-  same `sweetepoch` on purpose, so an old wland would lose the modem). Expect: Wi-Fi usable at about 2 min instead of 4.5; no modem crash without a
-  reflash (proof of 0003); the reason of the mediaserverd abort (`|mediaserverd|` lines), which is what stops YouTube.
+- **0201a** `a0467c38...` = 0200a plus `sweetquiesce=1 sweetoslog=mediaserverd` (606 characters). Booted once: modem fix 0003 and the early Wi-Fi scan
+  both held. `sweetquiesce=1` goes into every image from now on.
+- **Open: SpringBoard hangs after an app uses the microphone** (Translate; `TEST_LOG.md`, last row): its main thread waits for the capture service.
+  Next: the threads of mediaserverd in the freeze dump, `sweetfreeze_names=mediaserverd` (31 characters: drop `sweetoslog` and 6 more).
+- **Open: mediaserverd aborts in a loop on YouTube.** Boot 0201a again, open a video, read the `|mediaserverd|` lines. No microphone apps before it.
 - `tools/sweet-gpu-image.sh` needs `~/Developer/ios-sweet-work/bin` in PATH.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
@@ -39,7 +41,7 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
    `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
    `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
    They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
-3. **Start here:** the two boots that prove the Wi-Fi fix (State above), then saving in Files, then the mediaserverd abort with 0200w.
+3. **Start here:** 0201a again for Wi-Fi join and YouTube, then the microphone hang, then saving in Files (State above).
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
 5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on
