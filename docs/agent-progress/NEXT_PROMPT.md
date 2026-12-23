@@ -18,7 +18,8 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
   both held. `sweetquiesce=1` goes into every image from now on.
 - **Open: SpringBoard hangs after an app uses the microphone** (Translate; `TEST_LOG.md`, last row): its main thread waits for the capture service.
   Next: the threads of mediaserverd in the freeze dump, `sweetfreeze_names=mediaserverd` (31 characters: drop `sweetoslog` and 6 more).
-- **Open: mediaserverd aborts in a loop on YouTube.** Boot 0201a again, open a video, read the `|mediaserverd|` lines. No microphone apps before it.
+- **Open: no video plays** (YouTube, apple.com): mediaserverd aborts with an NSException when playback starts (17 times in 0201a-2). `excprobe.dylib`
+  being flashed as 0201a-3; play a video, then read the `|mediaserverd| EXC` lines. The user suspects Metal: mediaserverd does not load ours.
 - `tools/sweet-gpu-image.sh` needs `~/Developer/ios-sweet-work/bin` in PATH.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).

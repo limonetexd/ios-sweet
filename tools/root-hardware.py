@@ -5,7 +5,7 @@
 
 HW_DIR is what tools/hw-build.sh made (out/ and firmware/). Installs the Wi-Fi daemon, the speaker
 daemon with the ADSP, sensor and amplifier files, SweetAudio.driver and the BlueTool stand-in, and edits
-three things in launchd's merged plist: two new jobs and bluetoothd's transport. The SIM stays off
+four things in launchd's merged plist: two new jobs, bluetoothd's transport and mediaserverd's exception probe. The SIM stays off
 (cell.off, ipa.off). Each job ends at once unless boot-arg sweethw has its bit (1 Wi-Fi, 4 speaker). Originals are kept once as *.pre-hw and --undo puts them back.
 Run again it changes nothing.
 """
@@ -30,6 +30,7 @@ JOBS = {
                  'WLAND_SPEAKER_ATTEN_DB': '9'}),
 }
 BT = '/System/Library/LaunchDaemons/com.apple.bluetoothd.plist'
+MEDIA = '/System/Library/LaunchDaemons/com.apple.mediaserverd.plist'
 LOCAL = 'private/var/local/'
 
 
@@ -63,7 +64,7 @@ def main():
         return
 
     put = [(out('wland'), LOCAL + 'bin/wland', 0o755), (out('wland-speaker'), LOCAL + 'bin/wland-speaker', 0o755),
-           (out('hwrun'), LOCAL + 'bin/hwrun', 0o755), (out('netsvc'), LOCAL + 'bin/netsvc', 0o755),
+           (out('hwrun'), LOCAL + 'bin/hwrun', 0o755), (out('excprobe.dylib'), LOCAL + 'lib/excprobe.dylib', 0o755), (out('netsvc'), LOCAL + 'bin/netsvc', 0o755),
            (fw('awinic/aw882xx_pid_2032_acf.bin'), LOCAL + 'fw/awinic/aw882xx_pid_2032_acf.bin', 0o644)]
     put += [(fw('adsp/' + n), LOCAL + 'fw/adsp/' + n, 0o644) for n in sorted(os.listdir(fw('adsp')))]
     # The ADSP's sensors process stops the whole DSP, sound included, when it finds no configuration:
@@ -96,6 +97,9 @@ def main():
     for name, (argv, env) in JOBS.items():
         jobs[key(name)] = {'Label': 'org.ios-sweet.' + name, 'Program': argv[0], 'ProgramArguments': argv,
                            'EnvironmentVariables': env, 'RunAtLoad': True, 'UserName': 'root'}
+    # it aborts whenever a video starts: have it say why, on stderr (read with boot-arg sweetoslog=mediaserverd)
+    jobs[MEDIA].setdefault('EnvironmentVariables', {}).update(
+        DYLD_INSERT_LIBRARIES='/private/var/local/lib/excprobe.dylib', CFLOG_FORCE_STDERR='1')
     env = jobs[BT].setdefault('EnvironmentVariables', {})
     env['BT_HCI_TRANSPORT'] = 'H4BC:POSIX:com.apple.uart.bluetooth,3000000'
     env.pop('BT_DEVICE_ADDRESS', None)

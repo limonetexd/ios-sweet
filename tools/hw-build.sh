@@ -49,10 +49,11 @@ ios -o out/BlueTool dc/userspace/bt/bluetool-stub.c
 ios -o out/hwrun "$REPO/userland/hw/hwrun.c"
 ios -bundle -framework CoreFoundation -o out/SweetAudio.driver/SweetAudio dc/userspace/audio/sweet_audio_plugin.c
 cp dc/userspace/audio/Info.plist out/SweetAudio.driver/
+ios -fobjc-arc -dynamiclib -install_name /private/var/local/lib/excprobe.dylib -framework Foundation -o out/excprobe.dylib "$REPO/userland/hw/excprobe.m"
 sign() { codesign -f -s - --pagesize 4096 "$@"; }
-sign out/wland out/wland-speaker out/hwrun out/SweetAudio.driver/SweetAudio
+sign out/wland out/wland-speaker out/hwrun out/excprobe.dylib out/SweetAudio.driver/SweetAudio
 sign --entitlements "$wifi/phone/tools/netsvc-ents.plist" out/netsvc
 sign --entitlements dc/userspace/bt/bluetool.entitlements out/BlueTool
-codesign --verify --strict out/wland out/wland-speaker out/hwrun out/netsvc out/BlueTool out/SweetAudio.driver/SweetAudio
-(cd out && shasum -a 256 wland wland-speaker hwrun netsvc BlueTool SweetAudio.driver/SweetAudio SweetAudio.driver/Info.plist > SHA256SUMS)
+codesign --verify --strict out/wland out/wland-speaker out/hwrun out/excprobe.dylib out/netsvc out/BlueTool out/SweetAudio.driver/SweetAudio
+(cd out && shasum -a 256 wland wland-speaker hwrun excprobe.dylib netsvc BlueTool SweetAudio.driver/SweetAudio SweetAudio.driver/Info.plist > SHA256SUMS)
 echo "hw: $H/out"
