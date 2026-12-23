@@ -24,6 +24,7 @@ B="debug=0xc$([ "$SER" = 0 ] || echo " serial=$SER") cpus=8 keepsyms=1 -enable_k
 echo "boot-args: $B"
 [ ${#B} -le 607 ] || { echo "boot line is ${#B} bytes, 607 fit" >&2; exit 2; }
 python3 -I tools/mkpayload.py "$K/kernel.development.sweet" shim/out/sweet-gpupool.adt "shim/out/payload-$T.bin" --cmdline "$B" | tail -2
+rm -f shim/out/shim-boot.img   # so that a failed build stops here instead of copying the last image
 (cd shim && SHIM_CFLAGS="-DSHIM_GPUPROBE -DSHIM_GPUBOOT $([ "${SWEET_CPUMAX:-0}" = 1 ] && echo -DSHIM_CPUMAX) $([ "${SWEET_ZAP_OLD:-0}" = 1 ] && echo -DSHIM_ZAP_OLD)" ./build.sh "../shim/out/payload-$T.bin" 2>&1 | grep -E 'warning|error' || true)
 cp shim/out/shim-boot.img "shim/out/shim-boot-$T.img"
 python3 -I tools/unpack_bootv2.py "shim/out/shim-boot-$T.img" "shim/out/check-$T" >/dev/null
