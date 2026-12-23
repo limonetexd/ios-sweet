@@ -19,7 +19,8 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
 - **Open: SpringBoard hangs after an app uses the microphone** (Translate; `TEST_LOG.md`, last row): its main thread waits for the capture service.
   Next: the threads of mediaserverd in the freeze dump, `sweetfreeze_names=mediaserverd` (31 characters: drop `sweetoslog` and 6 more).
 - **Open: no video plays** (YouTube, apple.com): mediaserverd aborts with an NSException when playback starts (17 times in 0201a-2). `excprobe.dylib`
-  being flashed as 0201a-3; play a video, then read the `|mediaserverd| EXC` lines. The user suspects Metal: mediaserverd does not load ours.
+  is flashed (0201a-3) but not booted: USB wedged, the user holds Power + Volume down, then RAM boot 0201a; play a video, then read the `|mediaserverd| EXC` lines. The user suspects Metal: mediaserverd does not load ours.
+- **Open: Files cannot save to "En mi iPhone"**: the Save button is grey (user), no error line in the log. Cause not looked for yet.
 - `tools/sweet-gpu-image.sh` needs `~/Developer/ios-sweet-work/bin` in PATH.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
@@ -42,7 +43,7 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
    `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
    `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
    They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
-3. **Start here:** 0201a again for Wi-Fi join and YouTube, then the microphone hang, then saving in Files (State above).
+3. **Start here:** boot 0201a on the root with the probe (Wi-Fi key again, then YouTube and apple.com), read `EXC`; then the microphone hang and the grey Save button.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
 5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on
