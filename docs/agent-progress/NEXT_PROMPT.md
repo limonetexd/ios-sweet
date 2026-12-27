@@ -1,4 +1,4 @@
-# Next: finish batch 0200 (graphics + all the hardware), flash it, boot it at @2x
+# Next: a picture for videos (NV12 surfaces in Metal)
 
 Read first: `SPEC_BATCH_0200-2026-12-22.md`, the 2026-12-22 rows of `TEST_LOG.md` and `DECISIONS.md`. Grep the root `NOTES.md`
 before proposing a boot-arg. iOS 16.7 (option A). User, 2026-12-22: take the hardware code of DC28088/Dana, always with credit, all
@@ -18,9 +18,14 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
   both held. `sweetquiesce=1` goes into every image from now on.
 - **Open: SpringBoard hangs after an app uses the microphone** (Translate; `TEST_LOG.md`, last row): its main thread waits for the capture service.
   Next: the threads of mediaserverd in the freeze dump, `sweetfreeze_names=mediaserverd` (31 characters: drop `sweetoslog` and 6 more).
-- **Open: no video plays** (YouTube, apple.com): mediaserverd aborts with an NSException when playback starts (17 times in 0201a-2). `excprobe.dylib`
-  is flashed (0201a-3) but not booted: USB wedged, the user holds Power + Volume down, then RAM boot 0201a; play a video, then read the `|mediaserverd| EXC` lines. The user suspects Metal: mediaserverd does not load ours.
-- **Open: Files cannot save to "En mi iPhone"**: the Save button is grey (user), no error line in the log. Cause not looked for yet.
+- **0202a** `5e4027ce...` (2026-12-27, kernel `~/Developer/ios-sweet-work/kernel-0191`) is the best image: Files saves, videos have sound, no media crash.
+- **Open: videos have no picture.** backboardd's Metal refuses pixel format 500 (NV12, two planes). Seam: metal 0036's surface copy
+  (`rwd_read_lock`, `rwd_copy_refresh`, `rwd_copy_make` in `redwooddrawable.m`): convert '420v'/'420f' to RGBA8 on the CPU there, range and
+  matrix from the surface, bounds checked per plane, behind its own `sweetx` bit (0x800000 is free; the line stays at 607). DC28088 `9d16cc8` does this in their stack
+  (`SweetNV12.h`; credit). Measure the cost of a frame. Needs a userdata flash.
+- YouTube's "error licensing this video" is protected content: out of scope. Test with videos that are not music videos or films.
+- Open, smaller: sound and vibration start after about 3 minutes; mediaserverd restarts without a crash record; bluetoothd aborts 6 times a boot;
+  excprobe never printed `ready`; log of 0191: skip `0xc0084a44`.
 - `tools/sweet-gpu-image.sh` needs `~/Developer/ios-sweet-work/bin` in PATH.
 - Kernel: xnu 0185-0188 (`46a24d2`), CI run 51091826115 done, hash checked: `~/Developer/ios-sweet-work/kernel-0188/xnu-kernel`.
   0187 = the import, 0188 = fixes from its review + `sweethw=MASK` (1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth).
@@ -43,7 +48,7 @@ of it at once because it works for them; if it does not, Wi-Fi alone first. Agen
    `shim-boot-0200a.img` `30badf75...` = `sweethw=0xf`, everything on; `shim-boot-0200b.img` `bb17c5d1...` = `sweethw=0`, to bisect;
    `shim-boot-0200z.img` `e337519a...` = old zap address and `sweethw=0xb` (no speaker), if the GPU does not come up with 0200a.
    They need the payload of step 1 in `userdata`; with payload 0199 the bits 0x40 and up of `sweetx` do nothing in Metal.
-3. **Start here:** boot 0201a on the root with the probe (Wi-Fi key again, then YouTube and apple.com), read `EXC`; then the microphone hang and the grey Save button.
+3. **Start here:** the picture of videos (State above): host test of the conversion, metal patch, review, flash, boot. Then the microphone hang.
 4. The user looks at: wallpaper, Control Center icons, blur, Files; from minute 2: Settings > Wi-Fi, a tap's vibration, sound, Bluetooth.
    Log: `|hwrun|`, `SWEET SMMU`, `SWEET RPMH`, `SWEET BT`, `SWEET HAPTIC`, `SWEET AMP`, `SWEET AUDIOHAL`, `SWEET ENV`, `ZAP`.
 5. If a boot fails: bisect with `sweethw=`, then `sweetx=`, then `SWEET_ZAP_OLD=1` (never together with bit 4: the audio firmware would land on

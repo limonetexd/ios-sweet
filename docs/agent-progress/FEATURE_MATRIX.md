@@ -47,6 +47,8 @@ Fidelity is the real device unless stated. Commit = the kernel/image the observa
 | Vibration (AW8624) | partially-working | 0200a, two boots; felt by the user in the second. No soak | xnu 0187-0188 |
 | Bluetooth (WCN3990) | partially-working | 0200a second boot: a device connected with audio (user). One session, no soak | xnu 0187-0188 |
 | Speaker (ADSP + AW882xx) | partially-working | 0200a fourth boot: heard by the user, 0 underflows. One session, no soak; about 6 dB under Xiaomi's level on purpose | xnu 0187-0188, `1efa68e` |
+| Video playback (Safari) | partially-working | 0202a, one boot: sound, no picture (Metal refuses two-plane surfaces) | xnu 0189-0190 `2050444` |
+| Files: save to On My iPhone | partially-working | 0202a, one boot: user saved screenshots; files read back from the disk | xnu 0191 `2050444` |
 | Battery / fuel gauge | experimental | SDAM 58 % / 4031 mV on a different image (`notes/agents/INDEX.md:32-36`); roadmap C4 TODO | n/a |
 | TSENS thermal log | partially-working | NOTES:214 (44–59.8 °C) | 0143 |
 | Microphone | not-working | no kernel device; an app that asks for it (Translate) is followed by a blocked SpringBoard, 0201a | n/a |
