@@ -1,0 +1,789 @@
+
+Subject: metal 0045: a two-plane video surface as one RGB texture, under sweetx bit 0x800000
+
+backboardd asks for a decoder's surface as one texture of CoreAnimation's private format 500 (YCbCr
+4:2:0, two planes) and was refused: videos had sound and no picture (0202a). With the bit, and
+0036's 0x10000, a '420v' or '420f' surface gets 0036's kind of copy, RGBA8, converted by the
+processor when the surface's seed has moved: range from the format, matrix from IOSurfaceYCbCrMatrix
+(601, 709, 2020; none named: 709 from 720 lines up, else 601), chroma nearest, both planes checked
+against the allocation. One staging buffer per process, kept. The library's lock is held for the
+upload only. Logged as SWEET NV12: the first 16 fills and the averages of every 120.
+Credit: DC28088/ios-sweet, MIT. 9d16cc8 (SweetNV12.h) converts NV12 in their driver, 932c914 found
+that a sample of format 500 must be RGB. The idea and that finding are theirs; the code is new.
+Host test: drawable_test --refusals. Off: refused with the same sentence as before.
+
+diff --git a/userland/src/drawable_test.c b/userland/src/drawable_test.c
+index fc1887c..6944394 100644
+--- a/userland/src/drawable_test.c
++++ b/userland/src/drawable_test.c
+@@ -472,6 +472,298 @@ copies(void)
+ 	rwd_small_formats = small_was;
+ }
+ 
++/*
++ * metal 0045: a two-plane video surface as one RGB texture.
++ */
++static IOSurfaceRef
++nv12_surface(unsigned width, unsigned height, uint32_t fourcc, unsigned rows, unsigned gap)
++{
++	const unsigned cw = (width + 1) / 2, ch = (height + 1) / 2;
++	const int at = (int)(rows * height + gap);
++	const unsigned crows = rows + 64;   /* not the luma's, so that neither passes for the other */
++	CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0,
++	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++	CFMutableArrayRef planes = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
++	const int each[2][6] = {
++		{ (int)width, (int)height, (int)rows, 0, (int)(rows * height), 1 },
++		{ (int)cw, (int)ch, (int)crows, at, (int)(crows * ch), 2 },
++	};
++	const CFStringRef keys[6] = { kIOSurfacePlaneWidth, kIOSurfacePlaneHeight,
++	    kIOSurfacePlaneBytesPerRow, kIOSurfacePlaneOffset, kIOSurfacePlaneSize,
++	    kIOSurfacePlaneBytesPerElement };
++	const struct { CFStringRef key; int value; } whole[] = {
++		{ kIOSurfaceWidth, (int)width }, { kIOSurfaceHeight, (int)height },
++		{ kIOSurfacePixelFormat, (int)fourcc },
++		{ kIOSurfaceAllocSize, at + (int)(crows * ch) },
++	};
++
++	for (int p = 0; p < 2; p++) {
++		CFMutableDictionaryRef plane = CFDictionaryCreateMutable(NULL, 0,
++		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++
++		for (int k = 0; k < 6; k++) {
++			CFNumberRef n = num(each[p][k]);
++
++			CFDictionarySetValue(plane, keys[k], n);
++			CFRelease(n);
++		}
++		CFArrayAppendValue(planes, plane);
++		CFRelease(plane);
++	}
++	for (size_t i = 0; i < sizeof(whole) / sizeof(whole[0]); i++) {
++		CFNumberRef n = num(whole[i].value);
++
++		CFDictionarySetValue(props, whole[i].key, n);
++		CFRelease(n);
++	}
++	CFDictionarySetValue(props, kIOSurfacePlaneInfo, planes);
++	CFRelease(planes);
++	IOSurfaceRef surface = IOSurfaceCreate(props);
++	CFRelease(props);
++	return surface;
++}
++
++static void
++nv12_paint(IOSurfaceRef s, unsigned salt)
++{
++	IOSurfaceLock(s, 0, NULL);
++	for (size_t p = 0; p < 2; p++) {
++		uint8_t *base = IOSurfaceGetBaseAddressOfPlane(s, p);
++		size_t rows = IOSurfaceGetBytesPerRowOfPlane(s, p);
++
++		for (size_t y = 0; y < IOSurfaceGetHeightOfPlane(s, p); y++) {
++			for (size_t x = 0; x < rows; x++) {
++				base[y * rows + x] = copy_byte((unsigned)x, (unsigned)y,
++				    salt + (unsigned)p * 77);
++			}
++		}
++	}
++	IOSurfaceUnlock(s, 0, NULL);
++}
++
++/* the standard's own formula in floating point; `matrix` as Kr and Kb */
++static void
++nv12_expect(double y, double cb, double cr, double kr, double kb, int video, double rgb[3])
++{
++	const double kg = 1 - kr - kb;
++
++	y = video ? (y - 16) / 219 : y / 255;
++	cb = (cb - 128) / (video ? 224 : 255);
++	cr = (cr - 128) / (video ? 224 : 255);
++	rgb[0] = y + 2 * (1 - kr) * cr;
++	rgb[2] = y + 2 * (1 - kb) * cb;
++	rgb[1] = (y - kr * rgb[0] - kb * rgb[2]) / kg;
++	for (int i = 0; i < 3; i++) {
++		rgb[i] = (rgb[i] < 0 ? 0 : rgb[i] > 1 ? 1 : rgb[i]) * 255;
++	}
++}
++
++static const double nv12_k[3][2] = {
++	[RWD_BT601] = { 0.299, 0.114 }, [RWD_BT709] = { 0.2126, 0.0722 },
++	[RWD_BT2020] = { 0.2627, 0.0593 },
++};
++
++/* every texel of the copy against the formula, the surface read with IOSurface's own calls */
++static int
++nv12_holds(const struct rwd_copy *copy, IOSurfaceRef s, enum rwd_matrix matrix, int video)
++{
++	const struct fake_texture *t = (const struct fake_texture *)copy->texture;
++	int good = t->shape.pixel_format == 70 && t->cpp == 4;
++
++	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
++	const uint8_t *l = IOSurfaceGetBaseAddressOfPlane(s, 0);
++	const uint8_t *c = IOSurfaceGetBaseAddressOfPlane(s, 1);
++	size_t lr = IOSurfaceGetBytesPerRowOfPlane(s, 0), cr = IOSurfaceGetBytesPerRowOfPlane(s, 1);
++
++	for (unsigned y = 0; good && y < t->shape.height; y++) {
++		for (unsigned x = 0; good && x < t->shape.width; x++) {
++			const uint8_t *px = t->texels + ((size_t)y * t->shape.width + x) * 4;
++			const uint8_t *uv = c + (y / 2) * cr + (x / 2) * 2;
++			double want[3];
++
++			nv12_expect(l[y * lr + x], uv[0], uv[1], nv12_k[matrix][0],
++			    nv12_k[matrix][1], video, want);
++			for (int i = 0; i < 3; i++) {
++				double off = px[i] - want[i];
++
++				good = good && off < 1.0 && off > -1.0;
++			}
++			good = good && px[3] == 255;
++		}
++	}
++	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
++	return good;
++}
++
++static void
++nv12(void)
++{
++	static const struct { unsigned width, height, rows, gap; } sizes[] = {
++		{ 640, 360, 640, 0 }, { 854, 480, 896, 0 }, { 1920, 1080, 1920, 1920 * 8 },
++		{ 17, 9, 64, 128 }, { 1, 1, 64, 0 }, { 2, 3, 64, 0 }, { 33, 32, 34, 0 },
++	};
++	static const struct { CFStringRef name; enum rwd_matrix small, large; } names[] = {
++		{ NULL, RWD_BT601, RWD_BT709 }, { CFSTR("ITU_R_601_4"), RWD_BT601, RWD_BT601 },
++		{ CFSTR("ITU_R_709_2"), RWD_BT709, RWD_BT709 },
++		{ CFSTR("ITU_R_2020"), RWD_BT2020, RWD_BT2020 },
++		{ CFSTR("of no standard"), RWD_BT601, RWD_BT709 },
++	};
++	/* primaries of BT.709 video as the standard's tables give them, and black and white */
++	static const struct { uint8_t y, cb, cr, rgb[3]; } bars[] = {
++		{ 16, 128, 128, { 0, 0, 0 } }, { 235, 128, 128, { 255, 255, 255 } },
++		{ 63, 102, 240, { 255, 0, 0 } }, { 173, 42, 26, { 0, 255, 0 } },
++		{ 32, 240, 118, { 0, 0, 255 } },
++	};
++	const long bits_was = rwd_sweetx_bits;
++	char why[512];
++	int shared;
++
++	for (size_t i = 0; i < sizeof(bars) / sizeof(bars[0]); i++) {
++		uint8_t l[4] = { bars[i].y, bars[i].y, bars[i].y, bars[i].y }, out[16];
++		uint8_t c[2] = { bars[i].cb, bars[i].cr };
++		int good = 1;
++
++		rwd_nv12_convert(l, 2, c, 2, 2, 2, RWD_BT709, 1, out);
++		for (int k = 0; k < 12; k++) {
++			int off = out[k / 3 * 4 + k % 3] - bars[i].rgb[k % 3];
++
++			good = good && off >= -2 && off <= 2;
++		}
++		CHECK(good, "bar %zu is %u %u %u, not %u %u %u", i, out[0], out[1], out[2],
++		    bars[i].rgb[0], bars[i].rgb[1], bars[i].rgb[2]);
++	}
++
++	rwd_sweetx_bits = RWD_SWEETX_SURFCOPY | RWD_SWEETX_NV12;
++	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++		for (int video = 0; video < 2; video++) {
++			for (size_t m = 0; m < sizeof(names) / sizeof(names[0]); m++) {
++				const unsigned w = sizes[i].width, h = sizes[i].height;
++				const enum rwd_matrix matrix = h >= 720 ? names[m].large
++									: names[m].small;
++				struct rwd_texture_shape shape = copy_shape(500, w, h);
++				IOSurfaceRef s = nv12_surface(w, h, video ? '420v' : '420f',
++				    sizes[i].rows, sizes[i].gap);
++
++				CHECK(s != NULL, "a %ux%u video surface", w, h);
++				if (s == NULL) {
++					continue;
++				}
++				if (names[m].name != NULL) {
++					IOSurfaceSetValue(s, CFSTR("IOSurfaceYCbCrMatrix"),
++					    names[m].name);
++				}
++				nv12_paint(s, 5);
++				why[0] = 0;
++				struct rwd_copy *copy = rwd_copy_make(&fake_ops, NULL, s, &shape,
++				    &shared, why, sizeof(why));
++
++				CHECK(copy != NULL && nv12_holds(copy, s, matrix, video),
++				    "%ux%u rows %u video %d matrix %zu (%s)", w, h, sizes[i].rows,
++				    video, m, why);
++				if (copy != NULL) {
++					unsigned writes = fake_writes;
++
++					CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == 0 &&
++					    fake_writes == writes, "the same frame is not "
++					    "converted twice");
++					nv12_paint(s, 60);
++					CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == 1 &&
++					    nv12_holds(copy, s, matrix, video),
++					    "the next frame is");
++					nv12_paint(s, 61);
++					fake_refuse = 1;
++					CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == -1,
++					    "a refused upload is said");
++					fake_refuse = 0;
++					CHECK(rwd_copy_refresh(copy, why, sizeof(why)) == 1 &&
++					    nv12_holds(copy, s, matrix, video), "and tried again");
++					rwd_copy_release(copy);
++				}
++				CHECK(IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL) != 0,
++				    "no read lock is left");
++				CFRelease(s);
++			}
++		}
++	}
++
++	IOSurfaceRef s = nv12_surface(64, 64, '420v', 64, 0), bgra = copy_surface(64, 64, 'BGRA', 4,
++	    256, NULL), other = nv12_surface(64, 64, 'x420', 64, 0);
++	struct rwd_texture_shape shape = copy_shape(500, 64, 64), big = copy_shape(500, 66, 64),
++	    none = copy_shape(500, 0, 64), tall = copy_shape(500, 32, 32);
++	const unsigned made = fake_made;
++
++	CHECK(s != NULL && bgra != NULL, "surfaces to refuse");
++	nv12_paint(s, 1);
++	CHECK(rwd_copy_make(&fake_ops, NULL, s, &big, &shared, why, sizeof(why)) == NULL,
++	    "more texels than the planes hold are refused");
++	printf("drawable_test: nv12 size      -> %s\n", why);
++	CHECK(rwd_copy_make(&fake_ops, NULL, s, &none, &shared, why, sizeof(why)) == NULL,
++	    "and none at all");
++	CHECK(rwd_copy_make(&fake_ops, NULL, bgra, &shape, &shared, why, sizeof(why)) == NULL,
++	    "a surface of one plane is refused");
++	printf("drawable_test: nv12 one plane -> %s\n", why);
++	if (other != NULL) {
++		CHECK(rwd_copy_make(&fake_ops, NULL, other, &shape, &shared, why, sizeof(why)) ==
++		    NULL, "ten bits a sample are refused");
++		CFRelease(other);
++	}
++	CHECK(fake_made == made, "and no texture is made for any of them");
++	struct rwd_copy *part = rwd_copy_make(&fake_ops, NULL, s, &tall, &shared, why, sizeof(why));
++	CHECK(part != NULL && nv12_holds(part, s, RWD_BT601, 1), "a picture smaller than its surface");
++	if (part != NULL) {
++		IOSurfaceSetValue(s, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("ITU_R_709_2"));
++		CHECK(rwd_copy_refresh(part, why, sizeof(why)) == 1 &&
++		    nv12_holds(part, s, RWD_BT709, 1), "a matrix named after the first fill counts");
++		CHECK(rwd_copy_refresh(part, why, sizeof(why)) == 0, "once");
++		IOSurfaceSetValue(s, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("ITU_R_601_4"));
++		rwd_copy_release(part);
++	}
++
++	/* the import's own answer, by the bit */
++	struct rwd_surface took;
++	CHECK(rwd_texture_for_surface((struct rwa_device *)&took, s, 0, &shape, &took, why,
++	    sizeof(why)) == NULL && took.handle == RWD_COPYABLE, "the import offers the copy");
++	rwd_sweetx_bits = RWD_SWEETX_SURFCOPY;
++	CHECK(rwd_texture_for_surface((struct rwa_device *)&took, s, 0, &shape, &took, why,
++	    sizeof(why)) == NULL && took.handle == 0, "without the bit it does not");
++	CHECK(rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why, sizeof(why)) == NULL,
++	    "and no copy is made");
++	rwd_sweetx_bits = RWD_SWEETX_SURFCOPY | RWD_SWEETX_NV12;
++
++	/* two surfaces share the staging memory: four threads, both rewritten meanwhile */
++	IOSurfaceRef s2 = nv12_surface(200, 100, '420f', 256, 0);
++	struct rwd_texture_shape shape2 = copy_shape(500, 200, 100);
++	pthread_t threads[4];
++	struct copy_job jobs[4];
++
++	for (unsigned i = 0; i < 4; i++) {
++		jobs[i] = i & 1 ? (struct copy_job){ s2, shape2, 0 } : (struct copy_job){ s, shape, 0 };
++		pthread_create(&threads[i], NULL, copy_thread, &jobs[i]);
++	}
++	for (unsigned i = 0; i < 200; i++) {
++		nv12_paint(i & 1 ? s2 : s, i);
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		pthread_join(threads[i], NULL);
++		CHECK(jobs[i].bad == 0, "video thread %u: %d of 2000 rounds failed", i, jobs[i].bad);
++	}
++	struct rwd_copy *a = rwd_copy_make(&fake_ops, NULL, s, &shape, &shared, why, sizeof(why));
++	struct rwd_copy *b = rwd_copy_make(&fake_ops, NULL, s2, &shape2, &shared, why, sizeof(why));
++	CHECK(a != NULL && b != NULL && nv12_holds(a, s, RWD_BT601, 1) &&
++	    nv12_holds(b, s2, RWD_BT601, 0), "and each holds its own picture");
++	if (a != NULL) {
++		rwd_copy_release(a);
++	}
++	if (b != NULL) {
++		rwd_copy_release(b);
++	}
++	CFRelease(s);
++	CFRelease(s2);
++	CFRelease(bgra);
++	CHECK(fake_made == fake_freed && fake_locked == fake_unlocked, "all of it is given back");
++	rwd_sweetx_bits = bits_was;
++}
++
+ /*
+  * The cases the bridge owes a named refusal, run without a GPU and without a surface so that
+  * they can be read on any boot. Each is a mistake a caller can really make: CoreAnimation
+@@ -695,6 +987,7 @@ main(int argc, char **argv)
+ 	if (argc > 1 && strcmp(argv[1], "--refusals") == 0) {
+ 		refusals();
+ 		copies();   /* 0036 */
++		nv12();     /* 0045 */
+ 		printf("drawable_test: %d of %d checks failed\n", failed, checks);
+ 		return failed ? 1 : 0;
+ 	}
+diff --git a/userland/src/redwood_drawable.h b/userland/src/redwood_drawable.h
+index 05c6769..782953e 100644
+--- a/userland/src/redwood_drawable.h
++++ b/userland/src/redwood_drawable.h
+@@ -182,6 +182,7 @@ extern int rwd_small_formats;
+ #define RWD_SWEETX_VIEWPORT 0x40u   /* 0035: -setViewport:'s rectangle reaches the library */
+ #define RWD_SWEETX_SURFCOPY 0x10000u /* 0036: a copy of a surface the kernel does not lend */
+ /* 0044: 0x80000 is the library's (air_metal.c RWA_SWEETX_LINEWIDTH): lines are 1 px wide */
++#define RWD_SWEETX_NV12     0x800000u /* 0045: a two-plane video surface, converted to RGB */
+ extern long rwd_sweetx_bits;
+ unsigned rwd_sweetx(void);
+ unsigned rwd_sweetx_parse(const char *boot_args);
+@@ -285,6 +286,8 @@ struct rwd_copy {
+ 	uint32_t seed;                    /* the surface's when it was last read */
+ 	size_t rows;                      /* the surface's bytes per row */
+ 	uint64_t bytes;                   /* texel bytes one fill moves */
++	int nv12;                         /* 0045: filled by conversion, not by a plain read */
++	int matrix, matrix_named;         /* 0045: enum rwd_matrix; whether the surface named it */
+ };
+ /* a copy with one use taken, or NULL and a sentence. *shared: an existing one was found */
+ struct rwd_copy *rwd_copy_make(const struct rwd_copy_ops *ops, struct rwa_device *device,
+@@ -295,6 +298,26 @@ struct rwd_copy *rwd_copy_make(const struct rwd_copy_ops *ops, struct rwa_device
+ int rwd_copy_refresh(struct rwd_copy *copy, char *why, size_t why_size);
+ void rwd_copy_release(struct rwd_copy *copy);
+ 
++/*
++ * metal 0045 (boot-arg sweetx bit 0x800000, default off; needs 0036's bit 0x10000 too): a video
++ * frame. CoreAnimation asks for a '420v' or '420f' surface as ONE texture of its private format
++ * 500, and a sample of it must be RGB (DC28088's finding on iOS 26, commit 932c914: the luma
++ * plane alone was red, (Cr, Y, Cb) was green). So rwd_copy_make answers it with an RGBA8 copy
++ * that the processor converts: range from the surface's format, matrix from its
++ * IOSurfaceYCbCrMatrix (none: BT.709 from 720 lines up, else BT.601), chroma nearest.
++ * Known limit, 0036's too: the seed moves when a writer takes its lock, and IOSurface does not say
++ * that one is still writing. A bind in the middle of a write keeps that torn picture until the
++ * next write. A decoder hands its surface over after writing it, so this is not expected.
++ *
++ * rwd_nv12_convert is the arithmetic alone: `width` x `height` texels, tightly packed into `out`
++ * (width * height * 4 bytes). The caller has checked that both planes hold them.
++ */
++#define RWD_FORMAT_420_2P 500u
++enum rwd_matrix { RWD_BT601, RWD_BT709, RWD_BT2020 };
++void rwd_nv12_convert(const uint8_t *luma, size_t luma_rows, const uint8_t *chroma,
++		      size_t chroma_rows, unsigned width, unsigned height, enum rwd_matrix matrix,
++		      int video_range, uint8_t *out);
++
+ /*
+  * There is deliberately NO release call here. The buffer a surface's memory becomes belongs
+  * to freedreno's table of buffers from the moment the library imports it, and
+diff --git a/userland/src/redwooddrawable.m b/userland/src/redwooddrawable.m
+index 3e69cde..f8c51df 100644
+--- a/userland/src/redwooddrawable.m
++++ b/userland/src/redwooddrawable.m
+@@ -75,6 +75,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
++#include <time.h>
++#include <unistd.h>
+ 
+ #include "redwood_drawable.h"
+ 
+@@ -736,6 +738,15 @@
+ 		    "kernel to look up (a surface is given one when it is made shareable)");
+ 		return NULL;
+ 	}
++	if (want->pixel_format == RWD_FORMAT_420_2P && (rwd_sweetx() & RWD_SWEETX_NV12)) {
++		rwd_say(why, why_size, "surface %u is asked for as pixel format 500 (two planes): "
++		    "only a converted copy serves it", id);
++		if (took != NULL) {
++			took->surface = id;
++			took->handle = RWD_COPYABLE;   /* 0045 */
++		}
++		return NULL;
++	}
+ 	if (rwd_format_of_metal(want->pixel_format, &fourcc, &bytes_per_pixel, why,
+ 	    why_size) != 0) {
+ 		return NULL;
+@@ -839,6 +850,7 @@
+ 	__typeof__(IOSurfaceGetHeightOfPlane) *plane_height;
+ 	__typeof__(IOSurfaceGetBaseAddressOfPlane) *plane_base;
+ 	__typeof__(IOSurfaceGetBytesPerRowOfPlane) *plane_rows;
++	__typeof__(IOSurfaceCopyValue) *copy_value;
+ } rwd_io;
+ 
+ static int
+@@ -863,6 +875,7 @@
+ 			{ (void **)&rwd_io.plane_height, "IOSurfaceGetHeightOfPlane" },
+ 			{ (void **)&rwd_io.plane_base, "IOSurfaceGetBaseAddressOfPlane" },
+ 			{ (void **)&rwd_io.plane_rows, "IOSurfaceGetBytesPerRowOfPlane" },
++			{ (void **)&rwd_io.copy_value, "IOSurfaceCopyValue" },
+ 		};
+ 
+ 		ready = 1;
+@@ -878,6 +891,15 @@
+ 	return ready;
+ }
+ 
++/* `height` rows of `least` bytes, `rows` apart, from `start` in an allocation of `size`. The last
++ * row need only hold its texels; no product is formed that could wrap. */
++static int
++rwd_rows_fit(uint64_t start, uint64_t size, uint64_t rows, uint64_t least, uint64_t height)
++{
++	return height != 0 && rows >= least && start <= size && size - start >= least &&
++	       (height == 1 || (size - start - least) / (height - 1) >= rows);
++}
++
+ /*
+  * The surface locked for reading, its first texel and its real row length; or -1, a sentence,
+  * and nothing left locked. What rwd_texture_for_surface checks against the kernel's description
+@@ -933,9 +955,7 @@
+ 	uint64_t least = (uint64_t)width * bytes_per_pixel, size = rwd_io.alloc_size(surface);
+ 	uint64_t start = base >= whole ? (uint64_t)(base - whole) : UINT64_MAX;
+ 
+-	/* the last row need only hold its texels; no product is formed that could wrap */
+-	if (base == NULL || rows < least || start > size || size - start < least ||
+-	    (height > 1 && (size - start - least) / (height - 1) < rows)) {
++	if (base == NULL || !rwd_rows_fit(start, size, rows, least, height)) {
+ 		rwd_say(why, why_size, "surface %u cannot be read as %zux%zu texels of %u bytes: "
+ 		    "rows of %zu bytes in an allocation of %llu%s", id, width, height,
+ 		    bytes_per_pixel, rows, (unsigned long long)size,
+@@ -948,6 +968,285 @@
+ 	return 0;
+ }
+ 
++static uint8_t
++rwd_byte(int32_t v)     /* 19.13 fixed point, rounded and held to a byte */
++{
++	v = (v + 4096) >> 13;
++	return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++}
++
++void
++rwd_nv12_convert(const uint8_t *restrict luma, size_t luma_rows, const uint8_t *restrict chroma,
++		 size_t chroma_rows, unsigned width, unsigned height, enum rwd_matrix matrix,
++		 int video_range, uint8_t *restrict out)
++{
++	/* red from Cr, green from Cb, green from Cr, blue from Cb */
++	static const double weights[3][4] = {
++		[RWD_BT601] = { 1.402, 0.344136, 0.714136, 1.772 },
++		[RWD_BT709] = { 1.5748, 0.187324, 0.468124, 1.8556 },
++		[RWD_BT2020] = { 1.4746, 0.164553, 0.571353, 1.8814 },
++	};
++	const double chroma_scale = (video_range ? 255.0 / 224.0 : 1.0) * 8192;
++	const int32_t ky = (int32_t)((video_range ? 255.0 / 219.0 : 1.0) * 8192 + 0.5);
++	const int32_t rv = (int32_t)(weights[matrix][0] * chroma_scale + 0.5);
++	const int32_t gu = (int32_t)(weights[matrix][1] * chroma_scale + 0.5);
++	const int32_t gv = (int32_t)(weights[matrix][2] * chroma_scale + 0.5);
++	const int32_t bu = (int32_t)(weights[matrix][3] * chroma_scale + 0.5);
++	const int32_t black = video_range ? 16 : 0;
++
++	for (unsigned y = 0; y < height; y++) {
++		const uint8_t *restrict l = luma + (size_t)y * luma_rows;
++		const uint8_t *restrict c = chroma + (size_t)(y / 2) * chroma_rows;
++		uint8_t *restrict o = out + (size_t)y * width * 4;
++
++		/* this file is built with -O1, where a loop is vectorized only when it is asked */
++#pragma clang loop vectorize(enable) interleave(enable)
++		for (unsigned i = 0; i < width / 2; i++) {
++			const int32_t u = c[2 * i] - 128, v = c[2 * i + 1] - 128;
++			const int32_t r = rv * v, g = -gu * u - gv * v, b = bu * u;
++			const int32_t y0 = (l[2 * i] - black) * ky;
++			const int32_t y1 = (l[2 * i + 1] - black) * ky;
++
++			o[8 * i] = rwd_byte(y0 + r);
++			o[8 * i + 1] = rwd_byte(y0 + g);
++			o[8 * i + 2] = rwd_byte(y0 + b);
++			o[8 * i + 3] = 255;
++			o[8 * i + 4] = rwd_byte(y1 + r);
++			o[8 * i + 5] = rwd_byte(y1 + g);
++			o[8 * i + 6] = rwd_byte(y1 + b);
++			o[8 * i + 7] = 255;
++		}
++		if (width & 1) {
++			const unsigned x = width - 1;
++			const int32_t u = c[x] - 128, v = c[x + 1] - 128;
++			const int32_t y0 = (l[x] - black) * ky;
++
++			o[4 * x] = rwd_byte(y0 + rv * v);
++			o[4 * x + 1] = rwd_byte(y0 - gu * u - gv * v);
++			o[4 * x + 2] = rwd_byte(y0 + bu * u);
++			o[4 * x + 3] = 255;
++		}
++	}
++}
++
++/* the surface's own matrix, or the usual guess from its size; *named says which */
++static enum rwd_matrix
++rwd_nv12_matrix(IOSurfaceRef surface, unsigned height, int *named)
++{
++	enum rwd_matrix matrix = height >= 720 ? RWD_BT709 : RWD_BT601;
++	CFTypeRef value = rwd_io.copy_value(surface, CFSTR("IOSurfaceYCbCrMatrix"));
++
++	*named = 0;
++	if (value == NULL) {
++		return matrix;
++	}
++	if (CFGetTypeID(value) == CFStringGetTypeID()) {
++		*named = 1;
++		if (CFEqual(value, CFSTR("ITU_R_601_4"))) {
++			matrix = RWD_BT601;
++		} else if (CFEqual(value, CFSTR("ITU_R_709_2"))) {
++			matrix = RWD_BT709;
++		} else if (CFEqual(value, CFSTR("ITU_R_2020"))) {
++			matrix = RWD_BT2020;
++		} else {
++			*named = 0;
++		}
++	}
++	CFRelease(value);
++	return matrix;
++}
++
++/*
++ * One converted frame's staging memory, shared by every video texture of the process and kept:
++ * a stream has several surfaces and only one is converted at a time. The lock also guards the
++ * counters. Order: a copy's `fill`, this, IOSurfaceLock or the library's; so nothing that may be
++ * called with the library's lock held (rwd_copy_release) may take it.
++ */
++static pthread_mutex_t rwd_nv12_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint8_t *rwd_nv12_texels;
++static size_t rwd_nv12_size;
++
++static uint64_t
++rwd_now_us(void)
++{
++	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
++}
++
++/* 0, or -1 and a sentence: a surface of two 8-bit planes that hold width x height texels */
++static int
++rwd_nv12_check(IOSurfaceRef surface, uint32_t id, unsigned width, unsigned height, char *why,
++	       size_t why_size)
++{
++	const uint32_t is = rwd_io.pixel_format(surface);
++	const size_t planes = rwd_io.plane_count(surface);
++
++	if (width == 0 || height == 0 || width > 16384 || height > 16384) {
++		rwd_say(why, why_size, "surface %u is asked for as %ux%u", id, width, height);
++		return -1;
++	}
++	if (planes != 2 || (is != '420v' && is != '420f')) {
++		rwd_say(why, why_size, "surface %u is '%c%c%c%c' of %zu planes; '420v' and '420f' "
++		    "of two are converted", id, (char)(is >> 24), (char)(is >> 16),
++		    (char)(is >> 8), (char)is, planes);
++		return -1;
++	}
++	/* a decoder's surface may be larger than the picture, never smaller */
++	if (rwd_io.plane_width(surface, 0) < width || rwd_io.plane_height(surface, 0) < height ||
++	    rwd_io.plane_width(surface, 1) < width / 2 + width % 2 ||
++	    rwd_io.plane_height(surface, 1) < height / 2 + height % 2) {
++		rwd_say(why, why_size, "surface %u has planes of %zux%zu and %zux%zu and the "
++		    "descriptor asks for %ux%u", id, rwd_io.plane_width(surface, 0),
++		    rwd_io.plane_height(surface, 0), rwd_io.plane_width(surface, 1),
++		    rwd_io.plane_height(surface, 1), width, height);
++		return -1;
++	}
++	return 0;
++}
++
++/* rwd_nv12_lock held. The surface converted into rwd_nv12_texels, and unlocked again. */
++static int
++rwd_nv12_read(IOSurfaceRef surface, uint32_t id, unsigned width, unsigned height,
++	      enum rwd_matrix matrix, size_t *row_bytes, uint32_t *seed, char *why, size_t why_size)
++{
++	const uint32_t is = rwd_io.pixel_format(surface);
++	const unsigned cw = width / 2 + width % 2, ch = height / 2 + height % 2;
++	const size_t bytes = (size_t)width * height * 4;
++
++	if (rwd_nv12_check(surface, id, width, height, why, why_size) != 0) {
++		return -1;
++	}
++	if (rwd_nv12_size < bytes) {
++		uint8_t *grown = malloc(bytes);
++
++		if (grown == NULL) {
++			rwd_say(why, why_size, "no memory to convert surface %u", id);
++			return -1;
++		}
++		free(rwd_nv12_texels);
++		rwd_nv12_texels = grown;
++		rwd_nv12_size = bytes;
++	}
++
++	IOReturn locked = rwd_io.lock(surface, kIOSurfaceLockReadOnly, seed);
++
++	if (locked != kIOReturnSuccess) {
++		rwd_say(why, why_size, "surface %u could not be locked for reading: %#x", id,
++		    locked);
++		return -1;
++	}
++
++	/* the base may be the first plane's; its page is where the allocation can start */
++	const uintptr_t start = (uintptr_t)rwd_io.base(surface) & ~((uintptr_t)getpagesize() - 1);
++	const uint64_t size = rwd_io.alloc_size(surface);
++	const uint8_t *y = rwd_io.plane_base(surface, 0), *uv = rwd_io.plane_base(surface, 1);
++	const size_t yrows = rwd_io.plane_rows(surface, 0), uvrows = rwd_io.plane_rows(surface, 1);
++	int rc = 0;
++
++	if (start == 0 || (uintptr_t)y < start || (uintptr_t)uv < start ||
++	    !rwd_rows_fit((uintptr_t)y - start, size, yrows, width, height) ||
++	    !rwd_rows_fit((uintptr_t)uv - start, size, uvrows, (uint64_t)cw * 2, ch)) {
++		rwd_say(why, why_size, "surface %u cannot be read as %ux%u in two planes: rows of "
++		    "%zu and %zu bytes at %lld and %lld in an allocation of %llu%s", id, width,
++		    height, yrows, uvrows, (long long)((uintptr_t)y - start),
++		    (long long)((uintptr_t)uv - start), (unsigned long long)size,
++		    start == 0 ? ", not mapped here" : "");
++		rc = -1;
++	} else {
++		rwd_nv12_convert(y, yrows, uv, uvrows, width, height, matrix, is == '420v',
++		    rwd_nv12_texels);
++		*row_bytes = yrows;
++	}
++	rwd_io.unlock(surface, kIOSurfaceLockReadOnly, NULL);
++	return rc;
++}
++
++/* rwd_nv12_lock held: what the frames cost, the first 16 one by one and then every 120 */
++static void
++rwd_nv12_log(const struct rwd_copy *copy, enum rwd_matrix matrix, int named, uint64_t convert,
++	     uint64_t upload)
++{
++	static const char *const names[] = { "BT.601", "BT.709", "BT.2020" };
++	static unsigned long fills;
++	static uint64_t converts, uploads, longest;
++	const unsigned width = copy->shape.width, height = copy->shape.height;
++
++	fills++;
++	converts += convert;
++	uploads += upload;
++	longest = convert + upload > longest ? convert + upload : longest;
++	if (fills <= 16) {
++		unsigned long long sum[3] = { 0 }, n = 0;
++
++		for (unsigned y = 0; y < height; y += 37) {
++			for (unsigned x = 0; x < width; x += 29, n++) {
++				for (unsigned i = 0; i < 3; i++) {
++					sum[i] += rwd_nv12_texels[((size_t)y * width + x) * 4 + i];
++				}
++			}
++		}
++		printf("redwooddrawable: SWEET NV12 %lu: IOSurface %u %ux%u '%c%c%c%c' %s%s, seed "
++		       "%u: convert %llu us, upload %llu us, mean RGB %llu %llu %llu\n", fills,
++		    copy->id, width, height, (char)(copy->fourcc >> 24), (char)(copy->fourcc >> 16),
++		    (char)(copy->fourcc >> 8), (char)copy->fourcc, names[matrix],
++		    named ? "" : " (assumed)", copy->seed, (unsigned long long)convert,
++		    (unsigned long long)upload, sum[0] / n, sum[1] / n, sum[2] / n);
++		fflush(stdout);
++	}
++	if (fills % 120 == 0) {
++		printf("redwooddrawable: SWEET NV12 %lu fills, last 120 (%ux%u): convert %llu us, "
++		       "upload %llu us on average, longest %llu us\n", fills, width, height,
++		    (unsigned long long)(converts / 120), (unsigned long long)(uploads / 120),
++		    (unsigned long long)longest);
++		fflush(stdout);
++		converts = uploads = longest = 0;
++	}
++}
++
++/* copy->fill held. Naming a matrix does not move the seed: while it is a guess, ask again. */
++static int
++rwd_nv12_matrix_moved(const struct rwd_copy *copy)
++{
++	int named;
++
++	return copy->nv12 && !copy->matrix_named &&
++	       rwd_nv12_matrix((IOSurfaceRef)copy->iosurface, copy->shape.height, &named) !=
++		   (enum rwd_matrix)copy->matrix;
++}
++
++/* copy->fill held. 0, or -1 and a sentence with the copy as it was. */
++static int
++rwd_nv12_fill(struct rwd_copy *copy, char *why, size_t why_size)
++{
++	IOSurfaceRef surface = (IOSurfaceRef)copy->iosurface;
++	const unsigned width = copy->shape.width, height = copy->shape.height;
++	int named, rc;
++	enum rwd_matrix matrix = rwd_nv12_matrix(surface, height, &named);
++	uint32_t seed = 0;
++	size_t rows = 0;
++
++	pthread_mutex_lock(&rwd_nv12_lock);
++	uint64_t began = rwd_now_us(), converted;
++
++	rc = rwd_nv12_read(surface, copy->id, width, height, matrix, &rows, &seed, why, why_size);
++	converted = rwd_now_us();
++	if (rc == 0) {
++		copy->ops->lock();
++		rc = copy->ops->texture_write(copy->texture, 0, 0, NULL, NULL, rwd_nv12_texels,
++		    (size_t)width * 4, why, why_size);
++		copy->ops->unlock();
++	}
++	if (rc == 0) {
++		copy->filled = 1;
++		copy->seed = seed;
++		copy->rows = rows;
++		copy->matrix = matrix;
++		copy->matrix_named = named;
++		rwd_nv12_log(copy, matrix, named, converted - began, rwd_now_us() - converted);
++	}
++	pthread_mutex_unlock(&rwd_nv12_lock);
++	return rc;
++}
++
+ /* the copies alive in this process, and the lock that guards the list and the use counts; no
+  * other lock is ever taken inside it */
+ static struct rwd_copy *rwd_copies;
+@@ -963,10 +1262,15 @@
+ 	int rc;
+ 
+ 	pthread_mutex_lock(&copy->fill);
+-	if (copy->filled && rwd_io.seed(surface) == copy->seed) {
++	if (copy->filled && rwd_io.seed(surface) == copy->seed && !rwd_nv12_matrix_moved(copy)) {
+ 		pthread_mutex_unlock(&copy->fill);
+ 		return 0;
+ 	}
++	if (copy->nv12) {   /* 0045 */
++		rc = rwd_nv12_fill(copy, why, why_size);
++		pthread_mutex_unlock(&copy->fill);
++		return rc == 0 ? 1 : -1;
++	}
+ 	rc = rwd_read_lock(surface, copy->id, &copy->shape, &texels, &rows, &seed, why, why_size);
+ 	if (rc == 0) {
+ 		copy->ops->lock();
+@@ -1024,6 +1328,8 @@
+ 	struct rwd_copy *copy;
+ 	unsigned bytes_per_pixel = 0;
+ 	uint32_t fourcc = 0;
++	const int nv12 = want->pixel_format == RWD_FORMAT_420_2P &&
++			 (rwd_sweetx() & RWD_SWEETX_NV12) != 0;   /* 0045 */
+ 
+ 	*shared = 0;
+ 	if (id == 0 || !rwd_io_ready()) {
+@@ -1052,7 +1358,14 @@
+ 		return copy;
+ 	}
+ 
+-	if (rwd_format_of_metal(want->pixel_format, &fourcc, &bytes_per_pixel, why,
++	if (nv12) {
++		if (rwd_nv12_check((IOSurfaceRef)iosurface, id, want->width, want->height, why,
++		    why_size) != 0) {
++			return NULL;
++		}
++		fourcc = rwd_io.pixel_format((IOSurfaceRef)iosurface);
++		bytes_per_pixel = 4;
++	} else if (rwd_format_of_metal(want->pixel_format, &fourcc, &bytes_per_pixel, why,
+ 	    why_size) != 0) {
+ 		return NULL;
+ 	}
+@@ -1068,12 +1381,14 @@
+ 	copy->shape = *want;
+ 	copy->id = id;
+ 	copy->fourcc = fourcc;
++	copy->nv12 = nv12;
+ 	copy->bytes = (uint64_t)want->width * want->height * bytes_per_pixel;
+ 	pthread_mutex_init(&copy->fill, NULL);
+ 
+ 	struct rwd_texture_shape lib_shape = *want;   /* 0025: the stand-in format, as the import */
+ 
+-	lib_shape.pixel_format = rwd_xr_alias_format(want->pixel_format);
++	lib_shape.pixel_format = nv12 ? 70 /* MTLPixelFormatRGBA8Unorm */
++				      : rwd_xr_alias_format(want->pixel_format);
+ 	ops->lock();
+ 	copy->texture = ops->texture_create(device, &lib_shape, why, why_size);
+ 	ops->unlock();

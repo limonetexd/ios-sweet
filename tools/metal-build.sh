@@ -162,6 +162,7 @@ test() {
 payload() {
 	local air=ios/build/src/gallium/drivers/freedreno/libredwoodair.dylib
 	local b=pay/System/Library/Extensions/RedwoodMetal.bundle
+	# --pagesize: the page the known-good payloads were signed with; newer codesigns default to 16K
 	rm -rf pay
 	mkdir -p pay$PREFIX/lib "$b"
 	cp "$air" pay$PREFIX/lib/libredwoodair.dylib
@@ -169,12 +170,12 @@ payload() {
 	install_name_tool -id $PREFIX/lib/libredwoodair.dylib pay$PREFIX/lib/libredwoodair.dylib 2>/dev/null
 	cp obj/RedwoodMetal "$b/RedwoodMetal"
 	cp donor/userland/src/metal_plugin.plist "$b/Info.plist"
-	codesign -f -s - pay$PREFIX/lib/libredwoodair.dylib
-	codesign -f -s - "$b"
+	codesign -f -s - --pagesize 4096 pay$PREFIX/lib/libredwoodair.dylib
+	codesign -f -s - --pagesize 4096 "$b"
 	if [ -f obj/metaltest ]; then
 		mkdir -p pay$PREFIX/bin
 		cp obj/metaltest pay$PREFIX/bin/metaltest
-		codesign -f -s - pay$PREFIX/bin/metaltest
+		codesign -f -s - --pagesize 4096 pay$PREFIX/bin/metaltest
 	fi
 	if [ -f obj/default.metallib ]; then
 		mkdir -p pay$PREFIX/share/metaltest
@@ -182,7 +183,7 @@ payload() {
 	fi
 	if [ -f obj/fpfix.dylib ]; then
 		cp obj/fpfix.dylib pay$PREFIX/lib/fpfix.dylib
-		codesign -f -s - pay$PREFIX/lib/fpfix.dylib
+		codesign -f -s - --pagesize 4096 pay$PREFIX/lib/fpfix.dylib
 	fi
 	# Plain files for the root (preferences...), kept in git: userland/root-overlay/README.md
 	if [ -d "$REPO/userland/root-overlay" ]; then
