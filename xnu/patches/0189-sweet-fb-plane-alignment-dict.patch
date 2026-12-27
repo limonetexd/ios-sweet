@@ -1,0 +1,45 @@
+From: limonetexd
+Subject: [PATCH 0189] sweetx bit 0x100000: DisplayPipePlaneBaseAlignment is a dictionary, as VideoToolbox reads it
+
+What: AppleCLCD publishes {PlaneBaseAlignmentLinear = 64} instead of the bare number 64. Bit clear: the number, as before.
+
+Why: mediaserverd died of an uncaught NSException 17 times in boot 0201a-2, from the start of the first video on. DC28088
+found this cause on the same phone model: "-[__NSCFNumber objectForKey:]: unrecognized selector". Our log did not print
+the reason, so that ours is the same exception is likely, not shown.
+
+Credit: finding and fix by DC28088 (github.com/DC28088/ios-sweet, 3755735, their patch 0207); written anew here.
+
+Log: "SWEET FB: 0189 plane base alignment is a dictionary".
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bc0839e..d4cf899 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -993,7 +993,25 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("RedwoodWaitsForGPU", true);
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+-	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * 0189 (sweetx bit 0x100000): a dictionary. VideoToolbox looks up "PlaneBaseAlignmentLinear" in this
++	 * property; sent to a number, that lookup is an uncaught exception in mediaserverd.
++	 */
++	uint32_t sweetxAlign = 0;
++	(void)PE_parse_boot_argn("sweetx", &sweetxAlign, sizeof(sweetxAlign));
++	OSDictionary *align = (sweetxAlign & 0x100000) ? OSDictionary::withCapacity(1) : NULL;
++	if (align != NULL) {
++		OSNumber *linear = OSNumber::withNumber(64ULL, 32);
++		if (linear != NULL) {
++			align->setObject("PlaneBaseAlignmentLinear", linear);
++			linear->release();
++		}
++		setProperty("DisplayPipePlaneBaseAlignment", align);
++		align->release();
++		IOLog("SWEET FB: 0189 plane base alignment is a dictionary\n");
++	} else {
++		setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	}
+ 	registerService();
+ 	uint32_t accelOn = 1;
+ 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));

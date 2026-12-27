@@ -1,0 +1,43 @@
+From: limonetexd
+Subject: [PATCH 0190] sweetx bit 0x200000: the row stride of a surface plane goes where iOS reads it
+
+What: in the lock result, plane i's bytesPerRow is written at +0x10 of the plane's record instead of +0x08.
+Bit clear: +0x08, as before. Surfaces without planes (all of the user interface) do not change.
+
+Why: IOSurfaceClientGetBytesPerRowOfPlane of 20H392 reads client + i * 0x80 + 0xe0, and the records start at client + 0xd0
+(IOSurfaceClientGetWidthOfPlane). So every planar surface (NV12 video) had a row stride of 0 for its users.
+
+Credit: found by DC28088 (github.com/DC28088/ios-sweet, 3755735, their patch 0211) after a crash in the software H.264
+decoder; the offset was checked here in the shared cache; written anew.
+
+Log: "SWEET SURFACE: 0190 plane row stride at +0x10" at the first surface lock.
+
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 0f65b60..5568860 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1024,12 +1024,22 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 	put32(out, 0x44, s->cacheMode);
+ 	put32(out, 0x50, s->parentID);
+ 	put32(out, 0x54, 1);
++	/* 0190 (sweetx bit 0x200000): where the client reads a plane's row stride. -1: boot-arg not read yet */
++	static int strideAt = -1;
++	int at = strideAt;
++	if (at < 0) {
++		uint32_t sweetx = 0;
++		(void)PE_parse_boot_argn("sweetx", &sweetx, sizeof(sweetx));
++		at = (sweetx & 0x200000) ? 0x10 : 0x08;
++		strideAt = at;
++		IOLog("SWEET SURFACE: 0190 plane row stride at +%#x\n", at);
++	}
+ 	for (uint32_t i = 0; i < s->planeCount; i++) {
+ 		uint8_t *p = out + 0x68 + i * 0x80;
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
+ 		put32(p, 0x00, pl->width);
+ 		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
++		put32(p, at, pl->bytesPerRow);
+ 		put32(p, 0x0c, pl->offset);
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);

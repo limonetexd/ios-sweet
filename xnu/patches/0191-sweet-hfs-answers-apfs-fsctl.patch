@@ -1,0 +1,85 @@
+From: limonetexd
+Subject: [PATCH 0191] sweetx bit 0x400000: answer the APFS-only file questions (fsctl group 'J') on HFS
+
+What: when the file system returns ENOTTY for a group 'J' command, five commands get the answer of a file that is in no
+sync root and not purgeable. Every other command still fails with ENOTTY. Bit clear: ENOTTY for all, as before.
+
+Why: "On My iPhone" is listed in Files, but Save is grey. ios-poplar reports, on an Xperia with iOS 16.7.16 and an HFS
+root, that Files was empty and Safari had no download folder until the kernel answered these. That a grey Save has the
+same cause is not shown.
+
+Credit: ios-poplar (github.com/VictorX6996/ios-poplar, de237d255, MIT), sweet_apfs_answer() of their patch 0093.
+
+Log: "SWEET FILES: 0191 fileproviderd: APFS fsctl 0x... -> 0", the first 32.
+
+---
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 4e22c78..dbde4ae 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -12525,6 +12525,53 @@ handle_auth(vnode_t vp, u_long cmd, caddr_t data, u_long options, vfs_context_t
+ #define SET_PACKAGE_EXTENSION_ENTITLEMENT \
+ 	"com.apple.private.kernel.set-package-extensions"
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0191 (sweetx bit 0x400000): the fsctl group 'J' is APFS's; HFS returns ENOTTY for it. FileProvider asks it of each
++ * file in "On My iPhone" and takes an error for a file that is not there. Answer as for a file that belongs to no
++ * cloud. After ios-poplar's sweet_apfs_answer() (de237d255, MIT, Copyright its authors). The first 32 are logged.
++ */
++static int
++sweet_apfs_answer(u_long cmd, caddr_t data)
++{
++	static int on = -1;             /* -1: boot-arg not read yet */
++	static uint32_t said;
++	int error;
++
++	if (on < 0) {
++		uint32_t sweetx = 0;
++		(void)PE_parse_boot_argn("sweetx", &sweetx, sizeof(sweetx));
++		on = (sweetx & 0x400000) != 0;
++	}
++	if (!on) {
++		return ENOTTY;
++	}
++	switch (cmd) {
++	case _IOR('J', 0x47, uint64_t):         /* purgeable: no */
++	case _IOR('J', 0x48, uint32_t):         /* a sync root: no */
++	case _IOR('J', 0x4a, uint64_t):         /* the sync root it is in: none */
++		bzero(data, IOCPARM_LEN(cmd));
++		error = 0;
++		break;
++	case _IOW('J', 0x02, uint64_t):         /* keep directory statistics: the refusal its caller accepts */
++		error = EINVAL;
++		break;
++	case _IOC(IOC_INOUT, 'J', 0x20, 0x28):  /* read directory statistics: the same */
++		error = ENOTSUP;
++		break;
++	default:
++		error = ENOTTY;
++		break;
++	}
++	if (os_atomic_load(&said, relaxed) < 32 && os_atomic_inc_orig(&said, relaxed) < 32) {
++		char who[MAXCOMLEN + 1];
++		proc_selfname(who, sizeof(who));
++		printf("SWEET FILES: 0191 %s: APFS fsctl %#lx -> %d\n", who, cmd, error);
++	}
++	return error;
++}
++#endif
++
+ /*
+  * Make a filesystem-specific control call:
+  */
+@@ -12757,6 +12804,11 @@ unlock:
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (error == ENOTTY && IOCGROUP(cmd) == 'J') {
++			error = sweet_apfs_answer(cmd, data);
++		}
++#endif
+ 	}
+ 	} /* end switch stmt */
+ 
