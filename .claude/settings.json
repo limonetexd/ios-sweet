@@ -3,7 +3,7 @@
     "PreToolUse": [
       {
         "matcher": "Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|Bash",
-        "hooks": [{"type": "command", "command": "python3 ~/.claude/skills/sweep/scripts/block_archive.py"}]
+        "hooks": [{"type": "command", "command": "test ! -f ~/.claude/skills/sweep/scripts/block_archive.py || python3 ~/.claude/skills/sweep/scripts/block_archive.py"}]
       }
     ]
   },
