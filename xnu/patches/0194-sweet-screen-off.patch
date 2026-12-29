@@ -261,10 +261,11 @@ index d4cf899..b6bd13c 100644
  
  static uint32_t get32(const uint8_t *p, uint32_t off);   /* 0128: used by the presenter hand-over */
  
-@@ -251,6 +263,14 @@ class AppleCLCD : public IOMobileFramebuffer {
+@@ -251,6 +263,16 @@ class AppleCLCD : public IOMobileFramebuffer {
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
  	void vsyncRearm(IOTimerEventSource *sender);
++public:
 +	/* 0194: the display is on again: full rate now, not after the 500 ms tick */
 +	void darkKick(void)
 +	{
@@ -273,10 +274,11 @@ index d4cf899..b6bd13c 100644
 +			fVsync->wakeAtTime(mach_absolute_time());
 +		}
 +	}
++protected:
  	void publishModes(void);
  	void publishRefresh(void);
  	uint32_t            fRate;              /* 0150: refresh rate told to CoreAnimation, Hz (sweetfb_rate) */
-@@ -288,6 +308,8 @@ public:
+@@ -288,6 +310,8 @@ public:
  	bool          fDirty;
  	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
  	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -285,7 +287,7 @@ index d4cf899..b6bd13c 100644
  	uint32_t      fFadeStep;      /* fade-out steps done while off */
  	/* 0097: one line a second from a thread of ours, even if swaps stop (a freeze shows in it) */
  	IOLock       *fStatLock;
-@@ -1148,6 +1170,7 @@ AppleARMBacklight::start(IOService *provider)
+@@ -1148,6 +1172,7 @@ AppleARMBacklight::start(IOService *provider)
  		setProperty("digital-dimming-min-nits", (unsigned long long)SWEET_BL_NITS_MIN << 16, 32);
  	}
  	publish();
@@ -293,7 +295,7 @@ index d4cf899..b6bd13c 100644
  	registerService();
  	IOLog("SWEET BL: AppleARMBacklight published (DCS 0x51, levels %u..%u)\n", SWEET_BL_MIN, SWEET_BL_MAX);
  	/* Dana 0130 lines 126-129: sweetbl=N, one boot-time test level */
-@@ -1306,15 +1329,46 @@ void
+@@ -1306,15 +1331,46 @@ void
  AppleARMBacklight::applyCall(thread_call_param_t owner, thread_call_param_t)
  {
  	AppleARMBacklight *bl = (AppleARMBacklight *)owner;
@@ -342,7 +344,7 @@ index d4cf899..b6bd13c 100644
  	IOLockLock(bl->fLock);
  	if (error) {
  		++bl->fFailures;
-@@ -1324,6 +1378,16 @@ AppleARMBacklight::applyCall(thread_call_param_t owner, thread_call_param_t)
+@@ -1324,6 +1380,16 @@ AppleARMBacklight::applyCall(thread_call_param_t owner, thread_call_param_t)
  	IOLockUnlock(bl->fLock);
  }
  
@@ -359,7 +361,7 @@ index d4cf899..b6bd13c 100644
  /*
   * 0173: Dana 0130 lines 246-294, register for register and value for value. Every write below
   * is Dana's; the line in 0130 is given at each. One bounded wait: 50 ms in 50 us steps.
-@@ -1639,6 +1703,20 @@ AppleCLCD::vsyncRearm(IOTimerEventSource *sender)
+@@ -1639,6 +1705,20 @@ AppleCLCD::vsyncRearm(IOTimerEventSource *sender)
  		return;
  	}
  	fVsyncDeadline = fVsyncDeadline != 0 ? fVsyncDeadline + fVsyncPeriod : now + fVsyncPeriod;
@@ -380,7 +382,7 @@ index d4cf899..b6bd13c 100644
  	if (fVsyncDeadline <= now) {
  		fVsyncDeadline += ((now - fVsyncDeadline) / fVsyncPeriod + 1) * fVsyncPeriod;
  	}
-@@ -3285,13 +3363,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -3285,13 +3365,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		if (args->scalarInputCount >= 1) {
  			bool off = args->scalarInput[0] == 0;
  			IOLockLock(fFB->fLock);
