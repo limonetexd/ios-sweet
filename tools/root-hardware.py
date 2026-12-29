@@ -5,15 +5,18 @@
 
 HW_DIR is what tools/hw-build.sh made (out/ and firmware/). Installs the Wi-Fi daemon, the speaker
 daemon with the ADSP, sensor and amplifier files, SweetAudio.driver and the BlueTool stand-in, and edits
-four things in launchd's merged plist: two new jobs, bluetoothd's transport and mediaserverd's exception probe. The SIM stays off
-(cell.off, ipa.off). Each job ends at once unless boot-arg sweethw has its bit (1 Wi-Fi, 4 speaker). Originals are kept once as *.pre-hw and --undo puts them back.
+five things in launchd's merged plist: two new jobs, bluetoothd's transport, mediaserverd's exception probe and Apple's
+own CommCenter job, which launchd starts only with a /baseband node in the device tree (SWEET_SIM=1 in sweet-gpu-image.sh).
+For it Apple's modem file, already in the root, is unpacked where iOS looks. Mobile data stays off (ipa.off). Each job ends at once unless boot-arg sweethw has its bit (1 Wi-Fi, 4 speaker). Originals are kept once as *.pre-hw and --undo puts them back.
 Run again it changes nothing.
 """
 import filecmp
+import hashlib
 import os
 import plistlib
 import shutil
 import sys
+import zipfile
 
 PLIST = 'System/Library/xpc/launchd.plist'
 BLUETOOL = 'usr/sbin/BlueTool'
@@ -32,6 +35,12 @@ JOBS = {
 BT = '/System/Library/LaunchDaemons/com.apple.bluetoothd.plist'
 MEDIA = '/System/Library/LaunchDaemons/com.apple.mediaserverd.plist'
 LOCAL = 'private/var/local/'
+COMM = '/System/Library/LaunchDaemons/com.apple.CommCenter.plist'
+BBFW = 'usr/standalone/update/Mav17.Release.bbfw'
+# iOS looks for the modem's files under /private/preboot/<boot manifest hash of tools/mkadt.py> (DC28088's notes)
+MAV = 'usr/standalone/firmware/Baseband/Mav17'
+MAV_PREBOOT = 'private/preboot/%s/usr/local/standalone/firmware/Baseband/Mav17' % (
+    hashlib.sha384(b'sweet boot manifest').hexdigest().upper())
 
 
 def key(name):
@@ -60,6 +69,10 @@ def main():
         if os.path.isdir(on) and not os.path.exists(off):       # xnu 0187 moved it in, on disk
             os.makedirs(os.path.dirname(off), exist_ok=True)
             os.rename(on, off)
+        if os.path.islink(path(MAV_PREBOOT)):
+            shutil.rmtree(path('/'.join(MAV_PREBOOT.split('/')[:3])))
+        if os.path.isdir(path(MAV)):
+            shutil.rmtree(path(MAV))
         print('hardware: launchd.plist, BlueTool and the audio plug-ins as before; the files in /var/local stay, nothing starts them')
         return
 
@@ -87,8 +100,24 @@ def main():
         shutil.copyfile(src, path(dst))
         os.chmod(path(dst), mode)
         changed += 1
-    for name in ('cell.off', 'ipa.off'):
-        open(path(LOCAL + name), 'a').close()
+    open(path(LOCAL + 'ipa.off'), 'a').close()
+    if os.path.exists(path(LOCAL + 'cell.off')):    # wland leaves the SIM off by itself without sweetbb=1
+        os.remove(path(LOCAL + 'cell.off'))
+        changed += 1
+    with zipfile.ZipFile(path(BBFW)) as z:
+        os.makedirs(path(MAV), exist_ok=True)
+        for i in z.infolist():
+            if '/' in i.filename:
+                sys.exit('unexpected name in the modem file: ' + i.filename)
+            dst = path(MAV + '/' + i.filename)
+            if not os.path.exists(dst) or os.path.getsize(dst) != i.file_size:
+                with open(dst, 'wb') as f:
+                    f.write(z.read(i))
+                changed += 1
+    if not os.path.islink(path(MAV_PREBOOT)):
+        os.makedirs(os.path.dirname(path(MAV_PREBOOT)), exist_ok=True)
+        os.symlink('/' + MAV, path(MAV_PREBOOT))
+        changed += 1
 
     with open(path(PLIST), 'rb') as f:
         config = plistlib.load(f)
@@ -100,6 +129,10 @@ def main():
     # it aborts whenever a video starts: have it say why, on stderr (read with boot-arg sweetoslog=mediaserverd)
     jobs[MEDIA].setdefault('EnvironmentVariables', {}).update(
         DYLD_INSERT_LIBRARIES='/private/var/local/lib/excprobe.dylib', CFLOG_FORCE_STDERR='1')
+    with open(path(COMM[1:]), 'rb') as f:
+        jobs[COMM] = plistlib.load(f)
+    if jobs[COMM].get('_LimitLoadToDeviceTree') != 'baseband':
+        sys.exit('CommCenter would start without the /baseband node')
     env = jobs[BT].setdefault('EnvironmentVariables', {})
     env['BT_HCI_TRANSPORT'] = 'H4BC:POSIX:com.apple.uart.bluetooth,3000000'
     env.pop('BT_DEVICE_ADDRESS', None)

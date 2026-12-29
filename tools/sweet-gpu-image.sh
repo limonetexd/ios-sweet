@@ -18,6 +18,11 @@ python3 -I tools/mkadt.py shim/out/sweet-gpupool.adt --highmem --gpupool $([ "${
 if [ -n "${SWEET_HW:-}" ]; then
   python3 -I "$SWEET_HW/dc/tools/adt-add-haptics.py" shim/out/sweet-gpupool.adt shim/out/sweet-hw1.adt
   python3 -I "$SWEET_HW/dc/tools/adt-add-bluetooth.py" shim/out/sweet-hw1.adt shim/out/sweet-gpupool.adt "$SWEET_HW/firmware/bluetooth"
+  # SWEET_SIM=1: the /baseband node (xnu 0195, DC28088's tool); launchd starts the cellular CommCenter only with it
+  if [ "${SWEET_SIM:-0}" = 1 ]; then
+    python3 -I "$SWEET_HW/dc/tools/adt-add-baseband.py" shim/out/sweet-gpupool.adt shim/out/sweet-hw2.adt
+    mv shim/out/sweet-hw2.adt shim/out/sweet-gpupool.adt
+  fi
 fi
 # serial=0 is the kernel's default (osfmk/arm/arm_init.c:549) and the line is full: name it only when it is something else
 B="debug=0xc$([ "$SER" = 0 ] || echo " serial=$SER") cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=$HZ sweetgpu=2 sweetepoch=$EPOCH $EXTRA"

@@ -1,0 +1,17 @@
+wland: the SIM only with the kernel's baseband bridge, so that one boot-arg turns it on and off
+
+--- a/phone/wifi/cell.c
++++ b/phone/wifi/cell.c
+@@ -287,9 +287,10 @@
+ 	char args[1024] = "";
+ 	size_t n = sizeof(args) - 1;
+ 	sysctlbyname("kern.bootargs", args, &n, NULL, 0);
+-	if (!access("/var/local/cell.off", F_OK) || strstr(args, "sweetcell=0")) {
++	/* ios-sweet: without the kernel's bridge (sweetbb=1 or sweethw bit 0x80, xnu 0195) the radio stays as it was: off */
++	if (!access("/var/local/cell.off", F_OK) || strstr(args, "sweetcell=0") || access(BB_DEV, F_OK)) {
+ 		cell_on = 0;
+-		printf("cell: off (/var/local/cell.off or sweetcell=0)\n");
++		printf("cell: off (/var/local/cell.off, sweetcell=0 or no %s)\n", BB_DEV);
+ 		return;
+ 	}
+ 	printf("cell: QMI client for DMS/UIM/NAS/VOICE at ports %#x..%#x\n", CELL_PORT0, CELL_PORT0 + CELL_PORTS - 1);

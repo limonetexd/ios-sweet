@@ -2,7 +2,8 @@ From: HakiOS
 Subject: [PATCH 0193] sweet: orientation events carry the sensor time iOS wants (auto-rotate)
 
 CoreMotion reads the time of an orientation sample from a child event {0xff15, 2}. Without it every
-sample counts as stale, and iOS turns the screen only when the next one comes, after the phone was turned back.
+sample counts as stale. (Their port had this child when iOS rotated but the panel showed it only at the next turn;
+that second fault, if we have it too, is not solved here.)
 From Yofuness/ios-sunfish 0230 (MIT), who ported it from ios-redfin 1031 (MIT); unchanged.
 DC28088's 0237 (our 0192) has no such child, and no image of theirs with the orientation service was tried.
 Needs sweetmotion bit 0x40 (sweethw bit 0x10). NOT TESTED on this phone.

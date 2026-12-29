@@ -22,7 +22,7 @@ fi
 [ "$(git -C donor rev-parse HEAD)" = "$FLAME" ]
 mkdir -p dc
 git -C "$REPO" archive "$DC" userspace/wifi userspace/adsp userspace/bt userspace/audio userspace/sensors \
-	tools/adt.py tools/adt-add-haptics.py tools/adt-add-bluetooth.py | tar xf - -C dc
+	tools/adt.py tools/adt-add-haptics.py tools/adt-add-bluetooth.py tools/adt-add-baseband.py | tar xf - -C dc
 [ -e firmware ] || ln -s "$FW" firmware
 
 tree() {	# NAME PATCH...: a fresh clone of the donor with the patches, once per patch set
@@ -36,7 +36,7 @@ tree() {	# NAME PATCH...: a fresh clone of the donor with the patches, once per 
 	echo "$name-$sum"
 }
 wifi=$(tree wifi "$H"/dc/userspace/wifi/wland-0239/000[1-8]-*.patch "$REPO"/userland/hw/0001-wland-ios-sweet.patch \
-	"$REPO"/userland/hw/0003-wland-rmtfs-boot-session.patch)
+	"$REPO"/userland/hw/0003-wland-rmtfs-boot-session.patch "$REPO"/userland/hw/0005-wland-cell-needs-bridge.patch)
 spk=$(tree speaker "$H"/dc/userspace/wifi/patches/000[1-9]-*.patch "$H"/dc/userspace/wifi/patches/001[0-8]-*.patch \
 	"$REPO"/userland/hw/0002-speaker-safe-start.patch "$REPO"/userland/hw/0004-speaker-sensors.patch)
 cp dc/userspace/adsp/{sweet_pcm.c,sweet_pcm.h,sweet_pcm_levels.h,sweet_pcm_fifo.h,sweet_aw2032.c,sweet_aw2032.h,sweet_amp_ctl.h} "$spk/phone/wifi/"
