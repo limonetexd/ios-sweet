@@ -810,3 +810,20 @@ Fidelity: real device, one boot each: `partially-working` at most. Busy seconds 
 | 2026-12-23 | `userland/hw/excprobe.m` (prints reason and throw stack of an uncaught NSException), installed for mediaserverd by `tools/root-hardware.py` | Mac: a program that throws, with and without it; installer on a dummy root with the real launchd.plist | reason and stack printed, same exit status, undo exact | as expected (exit 134 both ways). An exception inside a dispatch block crashes this Mac's test program by itself, so that path was not tested. Not run on the phone | - |
 | 2026-12-23 | Root with `excprobe.dylib` (0201a-3) | `tools/metal-flash-test.sh`, snapshot-first | flashed, then booted | userdata written, 465.8 s; USB wedged afterwards (exit 3), **not booted yet**. User, about the earlier boot: when saving to "En mi iPhone" the Save button is grey | `logs/flash-0201a-3.txt` |
 | 2026-12-27 | **0202a** `5e4027ce...`: kernel xnu 0189-0191 (`2050444`, CI 52142767111, `09587f91...`), 0201a's line with `sweetx=0x7f80ff` (607 of 607) and a new `sweetepoch`; root of 0201a-3 | RAM boot, reversible; user at the phone | video plays, Save works | back after 632 s. **User: Files works "phenomenally" (screenshots saved in On My iPhone, read back from the disk); videos have sound but no picture; vibration and sound start after about 3 minutes.** Log: all three patches active; `CRASH mediaserverd` lines 68 -> **0**. mediaserverd was still started again 4 times with no crash record: cause unknown. excprobe printed nothing, not even `ready`: not shown to load. **No picture: `backboardd` refuses pixel format 500 (YCBCR8_420_2P, two planes), 9 times** (`rwd_format_of_metal`, `redwooddrawable.m`). A second YouTube video says "error licensing this video" (user's screenshot): protected content, out of scope. bluetoothd aborts 6 times (reason 1201), as in the three boots before. The 32 log lines of 0191 were used up by other programs (mostly mobileassetd, `0xc0084a44`) before Files opened, so which answers Files needed is not known | `logs/xnu-0202a.txt` |
+
+## 2026-12-29: sensors, auto-rotate, screen off, SIM: host only
+
+| date | build | procedure | expected | actual | artifacts |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-29 | sensor client (`userland/hw/0004`), Mac host | ios-sunfish's `phone/sensors/test.sh` on our copy, with UBSan; ASan left out: on this Mac even an empty ASan program dies at start | all pass | sensor client, compass maths and replay pass, exit 0 | - |
+| 2026-12-29 | SIM bridge files of xnu 0195, Mac host | DC28088's `tools/check-baseband-file-push.py` | pass | passed | - |
+| 2026-12-29 | `tools/hw-build.sh`: wland `9cc0e8cb...`, wland-speaker `cbd57ad9...` | build; compare with the last build | only these two change | as expected | `hw-userland/out`, before: `out-0203` |
+| 2026-12-29 | `tools/root-hardware.py` on `b2-0204.raw`, a copy of `b2-0189.raw` | run twice | installs, then changes nothing | 16 files, then 0; the CommCenter job asks for the `baseband` node | - |
+
+### 2026-12-29: why the sound stopped on boot 0203b (logs read from recovery, nothing written)
+
+- Expected: sound until power-off. Actual: silent from the next playback after 17:11:47 (2018 s after boot) until the end.
+- Cause, `verified` in two logs: iOS killed both `hwrun` jobs as idle (`JETSAM_REASON_MEMORY_IDLE_EXIT`): Wi-Fi's pid 48 at 2015.7 s, the speaker's pid 83 at 2018.7 s. The kernel was freeing memory: 200 idle kills in 2015-2757 s, one a second. Artifacts: `logs/0203b-ios/launchd.log.1` lines 37828 and 37953.
+- After it: no `SWEET AMP: gcc vote` line although mediaserverd played once for 38.65 s, so `wland-speaker` no longer served sound. Wi-Fi kept passing traffic, so `wland` lived on. Not known: how `wland-speaker` stopped.
+- Fix, `not-tested` on the phone: both jobs set EnablePressuredExit and EnableTransactions false and AbandonProcessGroup true; `hwrun` marks itself busy and logs `SWEET HWRUN: idle-exit state`. In `root/b2-0204.raw`.
+- Pass: over 40 minutes with memory pressure, both `hwrun` alive and sound still playing.

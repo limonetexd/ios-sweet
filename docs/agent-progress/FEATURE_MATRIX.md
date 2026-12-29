@@ -52,4 +52,8 @@ Fidelity is the real device unless stated. Commit = the kernel/image the observa
 | Battery / fuel gauge | experimental | SDAM 58 % / 4031 mV on a different image (`notes/agents/INDEX.md:32-36`); roadmap C4 TODO | n/a |
 | TSENS thermal log | partially-working | NOTES:214 (44–59.8 °C) | 0143 |
 | Microphone | not-working | no kernel device; an app that asks for it (Translate) is followed by a blocked SpringBoard, 0201a | n/a |
-| Camera, sensors, GPS, cellular, SEP | not-tested | README lists them absent; deferred by `CLAUDE.md` priority order or unbuilt here | n/a |
+| Camera, GPS, SEP | not-tested | README lists them absent; deferred by `CLAUDE.md` priority order or unbuilt here | n/a |
+| SIM: signal, calls (`sweethw` 0x80, `SWEET_SIM=1`) | not-tested | imported, host check only; data left out | xnu 0195 |
+| Screen off saves power (`sweethw` 0x40) | not-tested | imported | xnu 0194 |
+| Motion, light, proximity, compass (`sweethw` 0x10, 0x20) | not-tested | imported; host tests of the client pass | xnu 0192, `userland/hw/0004` |
+| Auto-rotate (`sweethw` 0x10) | not-tested | one cause fixed; a second one is possible | xnu 0193 |

@@ -23,3 +23,13 @@ decision | alternatives | why | revisit-if
 | **2026-12-22 (user):** import the hardware work of DC28088/Dana (Wi-Fi, Bluetooth, speaker, vibration) in one go, always with credit, each part behind its own boot-arg | ask for a licence first; one hardware phase at a time starting with Wi-Fi | the authors report all four working on this same phone; the user chose speed over one phase per part | an author objects, or a boot fails in a way the boot-args cannot isolate (then Wi-Fi alone first) |
 | **2026-12-22:** GPU zap region at 0x97f15000 (was 0x97715000) | keep the old address and leave the audio DSP off | the live DT's `reg` says so and DC28088 uses it; the DT node's name still carries the old one; the ADSP firmware spans 0x95700000-0x97d00000 and would overwrite it | the GPU does not come up: `SWEET_ZAP_OLD=1` |
 | **2026-12-22:** one boot-arg `sweethw=MASK` for the hardware | ten arguments on the line | they do not fit in 607 characters; each part can still be switched off without a rebuild | the line limit is raised |
+
+## 2026-12-29: features one by one from other ports, on our base
+
+| decision | alternatives | why | revisit if |
+| --- | --- | --- | --- |
+| Keep our base and take the SIM, screen off and sensors from DC28088 | move to their last iOS 16 version | user's choice, 2026-12-29 | several of them fail here |
+| One switch each: `sweethw` 0x10 and 0x20 sensors, 0x40 screen off, 0x80 SIM (with `SWEET_SIM=1` for the device tree) | one boot-arg each | the boot line has 607 bytes | - |
+| Screen off = brightness 0, panel awake | panel sleep, power cut | the panel did not always come back in their tests | someone shows a reliable wake |
+| No mobile data | their IPA path | kernel panics in their notes | they fix it |
+| Their CPU clocks while dark are left out | port their clock driver | our tree has no driver for that table | battery life is measured and too short |

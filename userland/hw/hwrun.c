@@ -8,11 +8,18 @@
  * ring that tools/sweet-boot-test.sh pulls, as "|hwrun| text" (boot-arg sweetnull, xnu 0188).
  * This root has no shell, so the "sleep 60; ... > log" of the DC28088 speaker job cannot be used.
  * Never restarts the program: one ADSP and one modem session per boot.
+ *
+ * iOS kills launchd jobs that look idle when memory runs short. It did so to both hwruns after 2015 s
+ * (boot 0203b, 2026-12-28, JETSAM_REASON_MEMORY_IDLE_EXIT) and the speaker stayed silent until the next
+ * boot, so the jobs opt out (tools/root-hardware.py) and hwrun also marks itself as busy.
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +57,23 @@ sweethw(void)
 	return hit ? strtoul(hit + 9, NULL, 0) : 0;
 }
 
+/* The kernel only kills idle jobs that are not "dirty". EINVAL = launchd does not track this job, so it is not a victim. */
+static int
+stay_alive(char *line, size_t size)
+{
+	int (*set_dirty)(pid_t, bool) = (int (*)(pid_t, bool))dlsym(RTLD_DEFAULT, "proc_set_dirty");
+	int (*get_dirty)(pid_t, uint32_t *) = (int (*)(pid_t, uint32_t *))dlsym(RTLD_DEFAULT, "proc_get_dirty");
+	uint32_t before = 0, after = 0;
+	if (set_dirty == NULL || get_dirty == NULL) {
+		return snprintf(line, size, "SWEET HWRUN: no proc_set_dirty\n");
+	}
+	(void)get_dirty(getpid(), &before);
+	int rc = set_dirty(getpid(), true);
+	(void)get_dirty(getpid(), &after);
+	/* 1 tracked, 2 may be killed when idle, 4 busy */
+	return snprintf(line, size, "SWEET HWRUN: idle-exit state %#x -> %#x, busy: %s\n", before, after, rc ? strerror(rc) : "ok");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -72,6 +96,9 @@ main(int argc, char **argv)
 	snprintf(old, sizeof(old), "%s.prev", argv[2]);
 	(void)rename(argv[2], old);
 	int log = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	n = stay_alive(line, sizeof(line));
+	put(log, line, (size_t)n);
+	put(1, line, (size_t)n);
 	int p[2];
 	if (pipe(p) != 0) {
 		return 1;

@@ -125,7 +125,9 @@ def main():
     before = plistlib.dumps(config, fmt=plistlib.FMT_BINARY)
     for name, (argv, env) in JOBS.items():
         jobs[key(name)] = {'Label': 'org.ios-sweet.' + name, 'Program': argv[0], 'ProgramArguments': argv,
-                           'EnvironmentVariables': env, 'RunAtLoad': True, 'UserName': 'root'}
+                           'EnvironmentVariables': env, 'RunAtLoad': True, 'UserName': 'root',
+                           # or iOS kills hwrun as idle when memory runs short, and the sound with it (boot 0203b)
+                           'EnablePressuredExit': False, 'EnableTransactions': False, 'AbandonProcessGroup': True}
     # it aborts whenever a video starts: have it say why, on stderr (read with boot-arg sweetoslog=mediaserverd)
     jobs[MEDIA].setdefault('EnvironmentVariables', {}).update(
         DYLD_INSERT_LIBRARIES='/private/var/local/lib/excprobe.dylib', CFLOG_FORCE_STDERR='1')
