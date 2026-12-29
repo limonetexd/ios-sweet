@@ -1,0 +1,433 @@
+From: HakiOS
+Subject: [PATCH 0194] sweet: screen off saves power (brightness 0, slower pollers), off by default
+
+From DC28088/ios-sweet xnu 0200 (display-dark state, slower USB/touch/key polling, 500 ms framebuffer tick)
+and 0242 (fade to black, then DCS 0x51 = 0, panel kept awake; their user reported it wakes reliably).
+Merged by hand: our framebuffer has a presenter thread and other fields. Ours: one switch, sweetsleep=1
+(sweethw bit 0x40); nothing is blanked before a brightness level is known; the level is sent up to four times on wake.
+Left out: the panel sleep commands and power cut (0202, 0203, 0226, 0228, 0229: the panel stayed black on wake)
+and the CPU clocks while dark. No new register: 0x51 is the brightness command already in use.
+Also names sweethw bit 0x80 for the SIM (0195). NOT TESTED on this phone.
+
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 5f44e4f..84f7731 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_motion.c			standard
++bsd/dev/sweet_dark.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/sweet_dark.c b/bsd/dev/sweet_dark.c
+new file mode 100644
+index 0000000..1c0eb98
+--- /dev/null
++++ b/bsd/dev/sweet_dark.c
+@@ -0,0 +1,78 @@
++/*
++ * 0194: display-dark state for sweet, from DC28088/ios-sweet 0200, adapted there from ios-flame (Pixel 4a
++ * "sunfish" port, MIT) xnu 0242 "display-dark idle", itself after akshaynexus/iOSPlus10 0382 (MIT).
++ *
++ * AppleCLCD's RequestPowerChange (SweetFramebuffer.cpp; backboardd sends it when the screen locks or
++ * wakes) calls sweet_dark_set(). While dark:
++ *   - USB: ud_thread polls every 20 ms instead of 1 ms once the host link was quiet for 2 s (an event or
++ *     a queued frame: 1 ms at once); the USB log thread every 250 ms instead of 100 ms
++ *   - touch polling stops while no finger is down; keys are polled every 40 ms instead of 20 ms
++ *   - the framebuffer tick comes every 500 ms after 5 s
++ * Boot-arg sweetsleep=1 (or sweethw bit 0x40); without it the flag stays 0 and nothing changes.
++ * Left out: their CPU clocks while dark (this tree has no driver for the clock table).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <pexpert/pexpert.h>
++
++int sweet_sleep_enabled(void);
++void sweet_dark_set(int dark);
++void sweet_dark_sleep(uint32_t ms);
++
++int sweet_display_dark;                 /* 1 while the display is off (and sweetsleep=1) */
++extern const uint32_t sweet_dark_usb_ms, sweet_dark_usblog_ms, sweet_dark_keys_ms, sweet_dark_fb_ms, sweet_dark_fb_after_ms;
++const uint32_t sweet_dark_usb_ms = 20;
++const uint32_t sweet_dark_usblog_ms = 250;
++const uint32_t sweet_dark_keys_ms = 40;
++const uint32_t sweet_dark_fb_ms = 500;
++const uint32_t sweet_dark_fb_after_ms = 5000;
++
++SYSCTL_INT(_kern, OID_AUTO, sweet_display_dark, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_display_dark, 0,
++    "SWEET: display off, kernel pollers slowed (0194)");
++
++int
++sweet_sleep_enabled(void)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		int en = 0;
++		(void)PE_parse_boot_argn("sweetsleep", &en, sizeof(en));
++		enabled = en != 0;
++	}
++	return enabled;
++}
++
++void
++sweet_dark_set(int dark)
++{
++	if (!sweet_sleep_enabled()) {
++		return;
++	}
++	(void)__atomic_exchange_n(&sweet_display_dark, dark ? 1 : 0, __ATOMIC_SEQ_CST);
++	if (!dark) {
++		thread_wakeup((event_t)&sweet_display_dark);
++	}
++}
++
++/* Sleep up to ms (0: no limit) while the display is dark; the display coming on ends it at once. */
++void
++sweet_dark_sleep(uint32_t ms)
++{
++	if (ms != 0) {
++		uint64_t deadline;
++		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline((event_t)&sweet_display_dark, THREAD_UNINT, deadline);
++	} else {
++		(void)assert_wait((event_t)&sweet_display_dark, THREAD_UNINT);
++	}
++	if (!__atomic_load_n(&sweet_display_dark, __ATOMIC_SEQ_CST)) {
++		clear_wait(current_thread(), THREAD_AWAKENED);  /* it came on before the wait was set up */
++	}
++	thread_block(THREAD_CONTINUE_NULL);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index a148608..f7fab43 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -15,6 +15,9 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
++extern int sweet_display_dark;          /* 0194: bsd/dev/sweet_dark.c */
++extern void sweet_dark_sleep(uint32_t ms);
++extern const uint32_t sweet_dark_keys_ms;
+ void sweet_keys_init(void);
+ 
+ #define KEYS_CORE_PA     0x0c440000u
+@@ -118,7 +121,12 @@ keys_thread(void *arg, wait_result_t result)
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
+-		keys_wait();
++		/* 0194: display dark, no key down: 40 ms (a press lasts 80 ms or more) */
++		if (!state[0] && !state[1] && !state[2] && __atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE)) {
++			sweet_dark_sleep(sweet_dark_keys_ms);
++		} else {
++			keys_wait();
++		}
+ 	}
+ }
+ 
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index bdda288..18b8a2e 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -22,6 +22,8 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern int sweet_display_dark;          /* 0194: bsd/dev/sweet_dark.c */
++extern void sweet_dark_sleep(uint32_t ms);
+ void sweet_touch_init(void);
+ 
+ #define TOUCH_SE_PA      0x00a84000u
+@@ -643,6 +645,11 @@ touch_thread(void *arg, wait_result_t result)
+ 				errors = 0;
+ 			}
+ 		}
++		/* 0194: display dark, no finger down: no polling until the display is on */
++		if (st.active == 0 && __atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE)) {
++			sweet_dark_sleep(0);
++			continue;
++		}
+ 		touch_wait(10);
+ 	}
+ 	touch_report(0, st.x, st.y);
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b6c1a41..ccac723 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -236,8 +236,14 @@ static struct {
+ 	unsigned    txq_head, txq_count;
+ 	bool        tx_busy;
+ 	uint64_t    rx_frames, tx_frames;
++	uint64_t    last_traffic;   /* 0194: mach time of the last event or queued TX frame */
++	bool        poll_long;      /* 0194: ud_thread is in a dark (20 ms) sleep: ud_if_output wakes it */
+ } ud;
+ 
++/* 0194: bsd/dev/sweet_dark.c */
++extern int sweet_display_dark;
++extern const uint32_t sweet_dark_usb_ms, sweet_dark_usblog_ms;
++
+ static inline void
+ dwc_wr(uint32_t off, uint32_t v)
+ {
+@@ -572,7 +578,11 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
+ 	ud.txq[(ud.txq_head + ud.txq_count) % UD_TXQ] = m;
+ 	ud.txq_count++;
+ 	ud_tx_kick_locked();
++	__atomic_store_n(&ud.last_traffic, mach_absolute_time(), __ATOMIC_SEQ_CST);     /* 0194 */
+ 	lck_mtx_unlock(ud.lock);
++	if (__atomic_load_n(&ud.poll_long, __ATOMIC_SEQ_CST)) {
++		thread_wakeup((event_t)&sweet_display_dark);    /* 0194: the completion is seen within 1 ms */
++	}
+ 	return 0;
+ }
+ 
+@@ -792,10 +802,34 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 				ud_event(ev);
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
++			__atomic_store_n(&ud.last_traffic, mach_absolute_time(), __ATOMIC_SEQ_CST);     /* 0194 */
+ 		}
+ 		if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+ 		}
++		/* 0194: dark and quiet for 2 s: the long sleep, on the dark channel (display on or TX wake it) */
++		uint64_t quiet_abs;
++		nanoseconds_to_absolutetime(2000ull * NSEC_PER_MSEC, &quiet_abs);
++		if (__atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE) &&
++		    mach_absolute_time() - __atomic_load_n(&ud.last_traffic, __ATOMIC_SEQ_CST) > quiet_abs) {
++			uint64_t deadline;
++			clock_interval_to_deadline(sweet_dark_usb_ms, NSEC_PER_MSEC, &deadline);
++			__atomic_store_n(&ud.poll_long, true, __ATOMIC_SEQ_CST);
++			(void)assert_wait_deadline((event_t)&sweet_display_dark, THREAD_UNINT, deadline);
++			/* a TX queued or the display on between the check and assert_wait: do not sleep long */
++			if (!__atomic_load_n(&sweet_display_dark, __ATOMIC_SEQ_CST) ||
++			    __atomic_load_n(&ud.txq_count, __ATOMIC_SEQ_CST) != 0 ||
++			    __atomic_load_n(&ud.tx_busy, __ATOMIC_SEQ_CST) ||
++			    mach_absolute_time() - __atomic_load_n(&ud.last_traffic, __ATOMIC_SEQ_CST) <= quiet_abs) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			}
++			thread_block(THREAD_CONTINUE_NULL);
++			__atomic_store_n(&ud.poll_long, false, __ATOMIC_SEQ_CST);
++			if (__atomic_load_n(&ud.tx_busy, __ATOMIC_SEQ_CST)) {
++				ud_sleep_ms(1);
++			}
++			continue;
++		}
+ 		ud_sleep_ms(1);
+ 	}
+ }
+@@ -825,7 +859,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	to.sin_port = htons(5140);
+ 	to.sin_addr.s_addr = htonl(0xc0a80701);         /* 192.168.7.1 */
+ 	for (;;) {
+-		ud_sleep_ms(100);
++		ud_sleep_ms(__atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE) ? sweet_dark_usblog_ms : 100);       /* 0194 */
+ 		if (!ud.configured) {
+ 			continue;
+ 		}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d4cf899..b6bd13c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -233,10 +233,22 @@ class AppleARMBacklight : public IOService {
+ 	int            sendLevel(uint32_t level);
+ 	void           publish(void);
+ 	void           request(uint32_t level, uint32_t value);
++	bool           fBlankWant, fBlanked;    /* 0194: requested / current brightness-0 blank (fLock) */
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	void           blank(bool off);         /* 0194: DCS 0x51 = 0 while off, the panel stays awake */
+ };
++/*
++ * 0194 (DC28088/ios-sweet 0200 and 0242): bsd/dev/sweet_dark.c, and what the display does while off:
++ * the frame is faded to black as before, then brightness 0. No sleep command and no power cut: on this
++ * phone model the panel did not always come back from those (their notes, 2026-11-09/10).
++ */
++extern "C" int sweet_display_dark;
++extern "C" const uint32_t sweet_dark_fb_ms, sweet_dark_fb_after_ms;
++extern "C" void sweet_dark_set(int dark);
++extern "C" int sweet_sleep_enabled(void);
++static AppleARMBacklight *sweet_backlight;
+ 
+ static uint32_t get32(const uint8_t *p, uint32_t off);   /* 0128: used by the presenter hand-over */
+ 
+@@ -251,6 +263,14 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 	void vsyncRearm(IOTimerEventSource *sender);
++	/* 0194: the display is on again: full rate now, not after the 500 ms tick */
++	void darkKick(void)
++	{
++		__atomic_store_n(&fDarkKick, true, __ATOMIC_RELEASE);
++		if (fVsync != NULL) {
++			fVsync->wakeAtTime(mach_absolute_time());
++		}
++	}
+ 	void publishModes(void);
+ 	void publishRefresh(void);
+ 	uint32_t            fRate;              /* 0150: refresh rate told to CoreAnimation, Hz (sweetfb_rate) */
+@@ -288,6 +308,8 @@ public:
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	uint64_t      fOffAt;         /* 0194: mach time of the last RequestPowerChange(0) (fLock) */
++	bool          fDarkKick;      /* 0194: display on during a slow dark tick: full rate from now */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 	/* 0097: one line a second from a thread of ours, even if swaps stop (a freeze shows in it) */
+ 	IOLock       *fStatLock;
+@@ -1148,6 +1170,7 @@ AppleARMBacklight::start(IOService *provider)
+ 		setProperty("digital-dimming-min-nits", (unsigned long long)SWEET_BL_NITS_MIN << 16, 32);
+ 	}
+ 	publish();
++	sweet_backlight = this;         /* 0194 */
+ 	registerService();
+ 	IOLog("SWEET BL: AppleARMBacklight published (DCS 0x51, levels %u..%u)\n", SWEET_BL_MIN, SWEET_BL_MAX);
+ 	/* Dana 0130 lines 126-129: sweetbl=N, one boot-time test level */
+@@ -1306,15 +1329,46 @@ void
+ AppleARMBacklight::applyCall(thread_call_param_t owner, thread_call_param_t)
+ {
+ 	AppleARMBacklight *bl = (AppleARMBacklight *)owner;
++	/*
++	 * 0194: brightness 0 while the display is off, the wanted level again when it is on. Only once a
++	 * level is known (fWanted), or there would be nothing to go back to and the screen stayed black.
++	 */
++	IOLockLock(bl->fLock);
++	bool blank = bl->fBlankWant && !bl->fBlanked && bl->fWanted != 0;
++	const bool unblank = !bl->fBlankWant && bl->fBlanked;
++	if (unblank) {
++		bl->fBlanked = false;
++		bl->fSent = 0;
++		bl->fFailures = 0;
++	}
++	IOLockUnlock(bl->fLock);
++	if (blank) {
++		IOSleep(150);                   /* the fade (8 ticks) reaches black first */
++		IOLockLock(bl->fLock);
++		blank = bl->fBlankWant;         /* (the display came on meanwhile: nothing sent) */
++		bl->fBlanked = blank;
++		IOLockUnlock(bl->fLock);
++		if (blank) {
++			const int e = bl->sendLevel(0);
++			static unsigned logged;
++			if (logged++ < 20 || e) {
++				IOLog("SWEET PANEL: blank: brightness 0 -> %d (panel awake)\n", e);
++			}
++		}
++	}
+ 	/* 0173 review: fWanted, fSent, fFailures under fLock; sendLevel outside it (up to 50 ms) */
+ 	IOLockLock(bl->fLock);
+ 	const uint32_t level = bl->fWanted;
+-	const bool skip = level == 0 || level == bl->fSent || bl->fFailures >= 4;
++	const bool skip = bl->fBlanked || level == 0 || level == bl->fSent || bl->fFailures >= 4;
+ 	IOLockUnlock(bl->fLock);
+ 	if (skip) {
+ 		return;
+ 	}
+-	const int error = bl->sendLevel(level);
++	int error = bl->sendLevel(level);
++	for (unsigned tries = 0; error && unblank && tries < 3; tries++) {
++		IOSleep(20);                    /* 0194: a lost command here would leave the screen black */
++		error = bl->sendLevel(level);
++	}
+ 	IOLockLock(bl->fLock);
+ 	if (error) {
+ 		++bl->fFailures;
+@@ -1324,6 +1378,16 @@ AppleARMBacklight::applyCall(thread_call_param_t owner, thread_call_param_t)
+ 	IOLockUnlock(bl->fLock);
+ }
+ 
++/* 0194: from RequestPowerChange */
++void
++AppleARMBacklight::blank(bool off)
++{
++	IOLockLock(fLock);
++	fBlankWant = off;
++	IOLockUnlock(fLock);
++	thread_call_enter(fCall);
++}
++
+ /*
+  * 0173: Dana 0130 lines 246-294, register for register and value for value. Every write below
+  * is Dana's; the line in 0130 is given at each. One bounded wait: 50 ms in 50 us steps.
+@@ -1639,6 +1703,20 @@ AppleCLCD::vsyncRearm(IOTimerEventSource *sender)
+ 		return;
+ 	}
+ 	fVsyncDeadline = fVsyncDeadline != 0 ? fVsyncDeadline + fVsyncPeriod : now + fVsyncPeriod;
++	/* 0194: dark for 5 s (the fade is long done): a tick every 500 ms; display on kicks it */
++	if (__atomic_exchange_n(&fDarkKick, false, __ATOMIC_ACQ_REL)) {
++		fVsyncDeadline = now + fVsyncPeriod;
++	} else if (__atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE)) {
++		uint64_t after, slow;
++		nanoseconds_to_absolutetime((uint64_t)sweet_dark_fb_after_ms * NSEC_PER_MSEC, &after);
++		nanoseconds_to_absolutetime((uint64_t)sweet_dark_fb_ms * NSEC_PER_MSEC, &slow);
++		IOLockLock(fLock);
++		const bool slowly = fPowerOff && now - fOffAt >= after;
++		IOLockUnlock(fLock);
++		if (slowly) {
++			fVsyncDeadline = now + slow;
++		}
++	}
+ 	if (fVsyncDeadline <= now) {
+ 		fVsyncDeadline += ((now - fVsyncDeadline) / fVsyncPeriod + 1) * fVsyncPeriod;
+ 	}
+@@ -3285,13 +3363,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
+ 			IOLockLock(fFB->fLock);
+-			if (off != fFB->fPowerOff) {
++			const bool change = off != fFB->fPowerOff;
++			if (change) {
++				if (off) {
++					fFB->fOffAt = mach_absolute_time();     /* 0194 */
++				}
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 				fFB->fShownValid = false;       /* 0143: (fading changes the panel) */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
++			if (sweet_sleep_enabled()) {    /* 0194 */
++				if (change && sweet_backlight != NULL) {
++					sweet_backlight->blank(off);
++				}
++				const bool wasDark = __atomic_load_n(&sweet_display_dark, __ATOMIC_ACQUIRE) != 0;
++				sweet_dark_set(off);
++				if (!off && wasDark) {
++					fFB->darkKick();
++				}
++			}
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 95eae64..4a72c99 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -191,7 +191,7 @@ gotit:
+ /*
+  * 0188: the boot line holds 607 characters and the hardware of 0187 needs ten arguments, so
+  * sweethw=MASK stands for them: 1 Wi-Fi, 2 vibration, 4 speaker, 8 Bluetooth, 0x10 motion,
+- * 0x20 light, proximity and compass. An argument that is
++ * 0x20 light, proximity and compass, 0x40 screen off, 0x80 SIM. An argument that is
+  * on the line itself wins. Only the kernel sees these; kern.bootargs shows the line as it was given.
+  */
+ static boolean_t
+@@ -207,6 +207,8 @@ sweet_hw_default(const char *name, void *ptr, int max_len)
+ 		{ 8, "sweetbt=1 sweetbtfast=1 sweetbtibs=1", "" },
+ 		{ 0x10, "sweetmotion=0x43", "" },       /* 0192: accelerometer, gyroscope, orientation (needs 4) */
+ 		{ 0x20, "sweetlight=0x49c", "" },       /* 0192: light, proximity, compass (needs 4) */
++		{ 0x40, "sweetsleep=1", "" },           /* 0194: brightness 0 and slow pollers while the screen is off */
++		{ 0x80, "sweetbb=1", "" },              /* 0195: the SIM (needs 1, the /baseband node and CommCenter) */
+ 		/* iOS plays vibration, speaker and Bluetooth sound through VirtualAudio. Its move is on disk: undone without them. */
+ 		{ 2 | 4 | 8, "sweetvaudio=1", "sweetvaudio=0" },
+ 	};

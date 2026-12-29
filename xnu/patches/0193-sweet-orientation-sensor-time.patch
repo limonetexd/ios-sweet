@@ -1,0 +1,30 @@
+From: HakiOS
+Subject: [PATCH 0193] sweet: orientation events carry the sensor time iOS wants (auto-rotate)
+
+CoreMotion reads the time of an orientation sample from a child event {0xff15, 2}. Without it every
+sample counts as stale, and iOS turns the screen only when the next one comes, after the phone was turned back.
+From Yofuness/ios-sunfish 0230 (MIT), who ported it from ios-redfin 1031 (MIT); unchanged.
+DC28088's 0237 (our 0192) has no such child, and no image of theirs with the orientation service was tried.
+Needs sweetmotion bit 0x40 (sweethw bit 0x10). NOT TESTED on this phone.
+
+---
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index db7d99a..934c3d6 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1334,6 +1334,15 @@ SweetHIDSensor::post(const struct sweet_motion_sample *s, IOHIDEvent **built)
+ 		if (event) {
+ 			event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage,
+ 			    (SInt32)(gSweetKnobs.orientbase + o));
++			/* 1031 (redfin; sunfish 0230): CoreMotion (sensorTimeFromHidChildEvent) wants child 0 = vendor event
++			 * {0xff15, 2} with an 8-byte sensor time; without it every sample is "stale". */
++			uint64_t st = ts;
++			IOHIDEvent *child = IOHIDEvent::vendorDefinedEvent(ts, 0xff15, 2, 0, (UInt8 *)&st,
++			    (UInt32)sizeof(st));
++			if (child) {
++				event->appendChild(child);      /* the children array retains it */
++				child->release();
++			}
+ 		}
+ 		snprintf(line, sizeof(line), "UIDeviceOrientation %lld (usage %lld)", o, gSweetKnobs.orientbase + o);
+ 		break;
